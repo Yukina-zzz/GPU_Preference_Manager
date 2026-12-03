@@ -1,82 +1,85 @@
 # GPU Preference Manager
 
-这个项目最初是为“混合输出”场景做的：比如显示器分别接在核显和独显上时，可以集中查看每个程序实际在用哪张 GPU，占用多少显存，并直接调整它的 GPU 偏好，不必每次都进入 Windows 设置，手动寻找 EXE、逐个添加再修改。
+一个面向 Windows 11 双显卡 / 混合输出环境的桌面小工具。
 
-GPU Preference Manager 是面向 Windows 11 混合显卡环境的 WPF 桌面工具。它把实时 GPU 占用、应用偏好、批量修改、历史记录和可恢复备份放在同一界面中。
+如果你也遇到过这种情况：一台显示器接在核显、另一台接在独显，或者只是想让浏览器、壁纸引擎、聊天软件老老实实待在核显上省电省显存，但它们总在后台偷偷吃着独显显存；想去 Windows 设置里改一下，还得翻半天目录手动找 EXE 逐个添加——这个工具就是为了把这件事变简单而做的。
 
-## AI 创作声明
+打开就能直接看到**现在哪些程序在用哪张显卡、各自占了多少显存**，选中程序就能一键指定独显、核显或恢复默认，不用再和 Windows 设置里藏得很深的图形列表较劲。
 
-> [!IMPORTANT]
-> **本项目几乎完全由 AI 创作（Almost entirely AI-created）。** 项目的架构、代码、测试、界面和文档主要由 OpenAI Codex 根据用户提出的需求与真实机器反馈生成和迭代；用户负责产品方向、体验反馈及最终验收。本项目尚未经过独立的专业安全审计，使用注册表写入功能前请自行评估风险并保留备份。
+## 下载与使用
 
-> 本工具管理的是 Windows GPU **偏好**，不是驱动级强制规则。应用仍可能自行枚举适配器、同时使用多张 GPU，或忽略系统偏好。修改后应重启目标程序并结合任务管理器核对实际 GPU 活动。
+前往 [Releases](https://github.com/Yukina-zzz/GPU_Preference_Manager/releases/latest) 下载最新版本（仅支持 Windows 11 x64）：
 
-## 主要能力
+- **单文件版**（`*-win-x64-single.exe`）：开箱即用，单个 EXE 随便放哪双击就能跑，推荐大多数人选这个。
+- **便携压缩包**（`*-win-x64-portable.zip`）：解压后运行 `GpuPreferenceManager.exe`，适合习惯绿色目录结构的用户。
 
-- 通过 DXGI 枚举适配器、LUID 和真实专用显存；
-- 按应用进程树归组多种 EXE、多个进程、多物理分区和多 GPU 的 PDH 数据；
-- 待处理、已指定、全部占用、忽略、异常、历史、适配器和设置视图，完整支持 Windows 11 深色/浅色主题实时切换与无损高清程序图标显示；
-- 批量设置特定适配器、通用节能、通用高性能或清除偏好；
-- 支持右侧应用决策台一键切换偏好以及程序行右键快捷设置，多 EXE 应用会明确选择实际写入目标；
-- 历史与回滚页面支持查看每笔事务改动前后的注册表项明细；
-- 可在本软件内手动修正高性能/节能 GPU 角色，管理适配器排除与恢复，不改写 Windows 全局角色；
-- 写前 UTF-16 `.reg` 备份、写后精确读取校验、失败补偿；
-- 首次 baseline、事务历史、撤销、冲突检测、回滚到节点和恢复 baseline；
-- 日志、设置、窗口状态、图标缓存和诊断 ZIP；诊断包默认不包含完整 SQLite 数据库。
+> 首次打开时 Windows 可能会弹出 SmartScreen 未知发布者提示（个人项目未购买代码签名证书），点“更多信息 → 仍要运行”即可。
 
-## 安全边界
+### 日常怎么用
 
-- 程序只管理当前用户 `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`；
-- `DirectXUserGlobalSettings` 在首版保持只读；
-- 自动测试的写操作仅针对 `HKCU\Software\GpuPreferenceManager.Tests\<Guid>`；
-- 适配器身份有歧义时禁用精确指定，不按名称或 GPU 0/1 猜测；
-- 不会自动结束或重启目标应用；
-- 数据和备份位于 `%LocalAppData%\GpuPreferenceManager`，不上传遥测。
+1. **看占用**：默认打开“待处理”列表，按专用显存从高到低排好，前台应用和后台进程分开归组，多进程软件（比如浏览器、Electron 应用）会自动合并显示，点开小箭头还能逐个看子进程和 PID。
+2. **改偏好**：
+   - 点中某一行，直接在右侧详情栏点 **指定独显 / 指定核显 / 恢复默认 / 忽略**；
+   - 或者直接**右键某一行**快捷设置；
+   - 想批量处理时，勾选左侧复选框再点顶部 **批量设置偏好**。
+3. **重启目标软件**：写入偏好后，需要把对应的软件关掉重开才会生效。
 
-## 构建和运行
+## 主要特点
 
-要求 Windows 11 x64 与 .NET SDK 10.0.302 或兼容的 10.0.x SDK。
+- **一眼看清显存去向**：按独显 / 核显分色标识实时占用与 30 秒显存峰值，多 EXE 组成的程序可以精确选定要改哪一个可执行文件。
+- **深浅双主题随系统切换**：原生 Win11 Fluent 风格，支持跟随系统或一键在深色、浅色之间切换，不会再出现浅深主题混杂。
+- **每次修改都可安全后悔**：写入前自动导出 `.reg` 备份并记录事务历史；在“历史与回滚”页里能清楚看到每次改动了哪些路径、改动前后的值，支持一键撤销最新操作、回滚到任意节点或恢复到首次运行时的初始状态。
+- **自动过滤虚拟显卡，支持手动校准**：自动识别并排除虚拟显示器、软件渲染器和远程显示适配器，避免干扰分配；如果双卡角色识别不符合你的预期，也可以在“显卡与系统”页里手动指定（只影响本工具判断，不改动 Windows 全局设置）。
+- **纯本地运行**：不联网、不上传任何数据，配置、图标缓存、历史记录和注册表备份全部存放在 `%LocalAppData%\GpuPreferenceManager`。
+
+## 使用前需要了解的几件事
+
+- **偏好不是强制锁死**：本工具读写的是 Windows 自带的应用图形偏好（`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`），属于系统给程序的调度建议。大多数软件都会遵守，但少数程序（如部分游戏引擎、专业软件）会自己枚举并决定使用哪张卡。
+- **不会帮你强关程序**：修改偏好后需要你自己重启对应程序，工具不会擅自结束任何进程。
+- **权限与系统进程**：部分受 Windows 保护的系统进程读不到完整 EXE 路径，会被归入“需留意”列表，这类项目无法也不应该随意写入偏好。
+- **显卡变动需重启本工具**：插拔外接显卡或重装驱动后，重启本程序即可重新识别最新硬件。
+
+## 从源码构建
+
+环境要求：Windows 11 x64 + [.NET 10 SDK](https://dotnet.microsoft.com/)。
 
 ```powershell
+# 还原、编译并运行单元测试
 dotnet restore --locked-mode
 dotnet build -c Release --no-restore
 dotnet test -c Release --no-build
+
+# 直接启动应用
 dotnet run --project .\src\GpuPreferenceManager.App
+
+# 打包 Portable ZIP 和 Single EXE（输出到 artifacts\release\）
+.\scripts\publish.ps1
 ```
 
-底层诊断命令：
+如果本地需要排查显卡枚举、注册表解析或 PDH 计数器问题，仓库里附带了一个命令行诊断工具 `GpuProbe`：
 
 ```powershell
-dotnet run --project .\tools\GpuProbe -- registry
 dotnet run --project .\tools\GpuProbe -- adapters
-dotnet run --project .\tools\GpuProbe -- sample --seconds 30
-dotnet run --project .\tools\GpuProbe -- inventory --seconds 10
+dotnet run --project .\tools\GpuProbe -- registry
+dotnet run --project .\tools\GpuProbe -- sample --seconds 10
 ```
 
-显式运行真实硬件集成测试：
+真实硬件集成测试默认跳过，需要在本机实跑时设置环境变量即可：
 
 ```powershell
 $env:GPM_RUN_WINDOWS_HARDWARE_TESTS = '1'
 dotnet test -c Release --no-build
 ```
 
-## 发布
+## 延伸文档
 
-最新正式版本可从 [GitHub Releases](https://github.com/Yukina-zzz/GPU_Preference_Manager/releases/latest) 下载。
+对底层实现细节感兴趣的开发者可以参考 `docs/` 目录：
 
-```powershell
-.\scripts\publish.ps1
-```
+- [架构与功能边界](docs/IMPLEMENTATION_STATUS.md)
+- [UserGpuPreferences 注册表格式](docs/REGISTRY_FORMAT.md)
+- [GPU 性能计数器采集说明](docs/GPU_COUNTERS.md)
+- [开发踩坑与技术备忘](docs/RESEARCH_NOTES.md)
 
-脚本生成 `artifacts\release\GpuPreferenceManager-1.0.0-win-x64-portable.zip` 和 `GpuPreferenceManager-1.0.0-win-x64-single.exe`。两者均为自包含 win-x64 发布且关闭裁剪。
+## 关于项目
 
-## 项目文档
-
-- [实现状态](docs/IMPLEMENTATION_STATUS.md)
-- [注册表格式](docs/REGISTRY_FORMAT.md)
-- [GPU 计数器说明](docs/GPU_COUNTERS.md)
-- [技术说明](docs/RESEARCH_NOTES.md)
-
-## 当前版本
-
-版本为 1.0.0。已修复 Windows 11 深色主题白底白字与程序图标失真问题，并基于一体化 Fluent 框架全面重构了前端界面：新增深浅双主题语义令牌与即时切换、侧边栏分类实时计数、右侧应用详情一键偏好决策台、历史事务变更明细预览、高清 PNG 图标缓存及交互式采样间隔设置。适配器仍只在程序启动时枚举。
+这是一个个人实用向开源小工具，代码和界面主要由作者把关需求与实机体验，并借助 AI 编程助手协作完成。项目以 [MIT License](LICENSE) 开源，欢迎提 Issue 或 PR 一起改进。

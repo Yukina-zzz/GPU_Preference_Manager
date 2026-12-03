@@ -1,17 +1,25 @@
-GPU Preference Manager 0.8.0
+GPU Preference Manager 1.0.0
 ================================
 
-Windows 11 x64 GPU 偏好审计与管理工具。
+面向 Windows 11 x64 双显卡 / 混合输出环境的 GPU 偏好管理工具。
 
-项目初衷：在显示器分别连接核显和独显等混合输出场景中，集中查看每个程序实际使用的 GPU，并直接调整应用偏好，避免反复进入 Windows 设置手动寻找 EXE、逐个添加和修改。
+快速上手
+--------
+1. 双击运行 GpuPreferenceManager.exe。
+2. 在主列表中查看各程序当前实际使用的显卡与专用显存占用。
+3. 点击任意程序，在右侧详情栏直接切换“指定独显 / 指定核显 / 恢复默认”，或右键行进行快捷操作。
+4. 修改完成后，重启对应的目标程序使其生效。
 
-AI 创作声明：本项目的架构、代码、测试、界面和文档几乎完全由 OpenAI Codex 根据用户需求与真实机器反馈创作；用户负责产品方向、体验反馈及最终验收。本项目尚未经过独立的专业安全审计。
+注意事项
+--------
+- 本工具修改的是当前用户的 Windows 应用 GPU 偏好（HKCU\Software\Microsoft\DirectX\UserGpuPreferences），
+  不会改动系统全局显卡设置，也不会自动结束任何正在运行的程序。
+- GPU 偏好属于系统调度建议，少数自行枚举显卡的程序可能会忽略该偏好。
+- 每次修改前都会自动备份注册表并记录事务历史，可在“历史与回滚”页面随时撤销或还原。
+- 程序完全离线运行，不收集也不上传任何遥测数据。
 
-重要：GPU 偏好不是驱动级强制规则。写入后请重启目标程序，并结合任务管理器核对实际 GPU 活动。
-
-运行：双击 GpuPreferenceManager.exe。
-数据：%LocalAppData%\GpuPreferenceManager
-备份：%LocalAppData%\GpuPreferenceManager\Backups
-日志：%LocalAppData%\GpuPreferenceManager\Logs
-
-程序不会自动结束目标应用，不会自动修改 DirectXUserGlobalSettings，也不上传遥测。
+本地文件位置
+------------
+数据根目录：%LocalAppData%\GpuPreferenceManager
+注册表备份：%LocalAppData%\GpuPreferenceManager\Backups
+运行日志：  %LocalAppData%\GpuPreferenceManager\Logs

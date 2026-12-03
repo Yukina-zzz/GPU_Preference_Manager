@@ -1,62 +1,29 @@
-# 实现状态
+# 架构与功能边界
 
-更新日期：2026-12-03
-应用版本：1.0.0
+这篇文档用来说明项目的代码组织方式，以及哪些事情工具会做、哪些刻意不做。
 
-## 当前能力
+## 项目结构
 
-- 使用 DXGI 枚举 GPU，并结合 DisplayConfig/设备实例信息显示设备管理器名称、排除虚拟和软件适配器；
-- 解析和无损序列化 `UserGpuPreferences`，保留未知字段及异常 token；
-- 通过 PDH 采集逐进程 GPU 引擎、专用显存和共享显存，并按完整进程树归组；
-- 支持前台应用/后台进程、搜索、自定义筛选、排序和逐进程展开；
-- 多 EXE 应用逐项显示独立规则，写入前明确选择实际可执行文件；
-- 支持不依赖批量勾选的单项右键偏好与忽略操作，菜单打开期间冻结表格更新；
-- 支持本地手动指定高性能/节能 GPU、手动排除、恢复和强制恢复自动排除项；
-- 支持通用节能、通用高性能、特定适配器及清除偏好；
-- 使用 SQLite 保存 baseline、事务历史和忽略列表，写入前导出 `.reg` 备份；
-- 支持读回校验、失败补偿、冲突检测、撤销、回滚到节点和恢复 baseline；
-- 提供 `GpuProbe registry/adapters/sample/inventory`、诊断 ZIP、Portable 和 SingleFile 发布，并由 GitHub Actions 生成校验值和正式 Release。
+解决方案按职责拆成三层外加一个诊断工具：
 
-## 安全边界
+- **`GpuPreferenceManager.Core`**：纯业务领域逻辑，不依赖 Windows API。负责解析与无损序列化注册表规则、显卡角色判断与设备键歧义检测、PDH 计数器实例名解析、按进程树汇总显存/引擎数据，以及程序分类逻辑。
+- **`GpuPreferenceManager.Windows`**：Windows 平台适配层。封装 DXGI 显卡枚举、DisplayConfig 设备实例路径关联、PDH 实时采样、进程信息查询、注册表读写与 `.reg` 备份、SQLite 事务历史与回滚服务、本地设置和诊断包导出。
+- **`GpuPreferenceManager.App`**：WPF + WPF-UI 桌面客户端。负责深浅双主题令牌管理（`Theming/` + `Themes/`）、无损 PNG 图标缓存（`Services/`）、MVVM 视图模型（`ViewModels/`）以及模块化业务视图（`Views/`）。
+- **`tools/GpuProbe`**：命令行诊断程序，用于脱离界面单独验证注册表读取、显卡枚举和 PDH 采样。
 
-- 只管理当前用户的 `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`；
-- `DirectXUserGlobalSettings` 保持只读；
-- 非 `REG_SZ` 应用值拒绝写入和类型降级回滚；
-- 适配器身份歧义时始终禁止精确分配；虚拟、软件和远程设备默认排除，强制恢复也不会绕过设备键安全检查；
-- 测试写入仅使用随机 `HKCU\Software\GpuPreferenceManager.Tests\<Guid>`；
-- 不自动结束或重启目标程序，不承诺应用一定遵循 Windows GPU 偏好；
-- EXE 当前未进行代码签名，首次下载可能触发 SmartScreen 提示。
+## 设计约束与安全边界
 
-## 当前验收结果
+为了确保修改注册表时足够稳妥，项目定下了几条硬性边界：
 
-- Windows 11 x64、.NET SDK 10.0.302，Release 构建 0 警告、0 错误；
-- 普通测试 59 通过，3 个硬件测试按策略跳过；
-- 3 个显式真实硬件测试通过，0 失败、0 跳过；
-- `dotnet format --verify-no-changes` 通过；
-- 四项 `GpuProbe` 验收命令退出码均为 0，30 秒 PDH 采样 `unparsed=0`；
-- UI 自动验收确认原生窗口控制、选择即时响应、持续采样和多进程展开稳定；
-- `SQLitePCLRaw.lib.e_sqlite3` 已从命中高危公告 `GHSA-2m69-gcr7-jv3q` 的 2.1.11 固定到 2.1.12，发布前重新执行 NuGet 漏洞扫描。
+1. **只动当前用户偏好键**：只读写 `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`，绝不改动 `DirectXUserGlobalSettings` 或系统级驱动设置。
+2. **绝不盲猜目标显卡**：当多张物理显卡生成相同的 `SpecificAdapter` 设备键时，标记为歧义并禁用精确指定，不按列表顺序（GPU 0 / GPU 1）或名称去猜。
+3. **无损保留未知字段**：修改某条应用规则时，只增删或更新 GPU 偏好相关字段，原样保留 Windows 或其他工具写入的额外 token；遇到非 `REG_SZ` 类型的异常注册表值时拒绝写入与降级覆盖。
+4. **先备份、再校验、可回滚**：每次写入都会提前导出 UTF-16 `.reg` 备份并记录事务前后状态，写完读回校验，失败则触发补偿回滚；冲突检测避免覆盖用户外部手改过的规则。
+5. **多 EXE 应用显式指定目标**：按进程树归组后，如果一组程序下包含多个不同的可执行文件，不会擅自一锅端全改，必须在界面上明确选择具体 EXE 后再写入。
+6. **不越界干预其他进程**：不会自动结束或重启任何目标程序，也不尝试驱动级强制锁卡。
 
-## 当前机器适配器结果
+## 有意不做的事情
 
-- AMD Radeon RX 6650 XT：`1002&73EF&1EFE`，可分配，高性能角色；
-- AMD Radeon(TM) Graphics：`1002&164E&164E1002`，可分配，节能角色；
-- GameViewer Virtual Display Adapter：自动识别并排除；
-- Microsoft Basic Render Driver：根据 DXGI Software 标志排除。
-
-## 有意未实现
-
-- 运行期间重新枚举显卡；显卡热插拔、驱动重启或拓扑变化后需重启本程序；
-- 自动结束或重启目标应用；
-- 驱动级强制指定 GPU。
-
-## 仍需外部环境验证
-
-- 在可安全重启的真实应用上完成偏好切换、进程重启和任务管理器交叉核对；
-- 连续运行一小时的资源与稳定性观察；
-- 干净 Windows 11 x64 设备上的安装、SmartScreen 与杀毒软件行为；
-- 其他 GPU 厂商、更多虚拟显示驱动和远程桌面拓扑。
-
-## 1.0.0 发布文件
-
-发布文件及最新 SHA-256 以 GitHub Release 页面和随附的 `SHA256SUMS.txt` 为准。
+- **运行期热插拔重新枚举显卡**：显卡拓扑发生变化（如插拔外接显卡、重装驱动）后，请直接重启本程序。
+- **后台常驻与自启托盘**：定位是按需打开、看完改完就关的轻量工具，不做常驻后台保活。
+- **在线更新与遥测**：完全离线运行，不内置任何联网统计或静默升级逻辑。
