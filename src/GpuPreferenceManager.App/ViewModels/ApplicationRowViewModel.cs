@@ -1,14 +1,28 @@
+using System.Windows;
+using System.Windows.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
+using GpuPreferenceManager.App.Services;
 using GpuPreferenceManager.Core.Adapters;
 using GpuPreferenceManager.Core.Applications;
 using GpuPreferenceManager.Core.Registry;
 
 namespace GpuPreferenceManager.App.ViewModels;
 
+public enum PreferenceBadgeTone
+{
+    Default,
+    Discrete,
+    Integrated,
+    Specific,
+    Multiple,
+    Warning,
+}
+
 public sealed partial class ApplicationRowViewModel : ObservableObject
 {
     private const long DisplayUsageThresholdBytes = 100 * 1024;
     private IReadOnlyList<GpuAdapterInfo> _currentAdapters = [];
+    private bool _iconRequested;
 
     [ObservableProperty]
     private bool _isSelected;
@@ -18,6 +32,9 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _areProcessesExpanded;
+
+    [ObservableProperty]
+    private ImageSource? _appIcon;
 
     [ObservableProperty]
     private string _displayName = string.Empty;
@@ -47,10 +64,31 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
     private string _preferenceSummary = string.Empty;
 
     [ObservableProperty]
+    private string _preferenceShortSummary = string.Empty;
+
+    [ObservableProperty]
+    private PreferenceBadgeTone _preferenceBadgeTone = PreferenceBadgeTone.Default;
+
+    [ObservableProperty]
     private string _actualGpu = "尚未检测到 GPU 活动";
 
     [ObservableProperty]
     private string _actualGpuTable = "无 GPU 活动";
+
+    [ObservableProperty]
+    private string _primaryGpuName = "无 GPU 活动";
+
+    [ObservableProperty]
+    private string _secondaryGpuText = string.Empty;
+
+    [ObservableProperty]
+    private bool _hasSecondaryGpu;
+
+    [ObservableProperty]
+    private bool _hasGpuActivity;
+
+    [ObservableProperty]
+    private bool _usesDiscreteGpu;
 
     [ObservableProperty]
     private string _adapterUsageDetails = string.Empty;
@@ -99,6 +137,12 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
 
     public string GroupDisplayName => HasMultipleProcesses ? $"{DisplayName} ({ProcessCount})" : DisplayName;
 
+    public string ProcessCountBadge => $"{ProcessCount} 进程";
+
+    public string FallbackInitial => string.IsNullOrWhiteSpace(DisplayName)
+        ? "?"
+        : char.ToUpperInvariant(DisplayName.Trim()[0]).ToString();
+
     public string ProcessSection => IsForegroundApplication ? "前台应用" : "后台进程";
 
     public string DedicatedDisplay => FormatBytes(DedicatedBytes);
@@ -113,7 +157,76 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
 
     public string MemorySummary => BuildMemorySummary(DedicatedBytes, OtherDedicatedBytes);
 
+    public string PrimaryMemoryValue => DedicatedBytes >= DisplayUsageThresholdBytes
+        ? FormatBytes(DedicatedBytes)
+        : OtherDedicatedBytes >= DisplayUsageThresholdBytes
+            ? FormatBytes(OtherDedicatedBytes)
+            : "—";
+
+    public string PrimaryMemoryLabel => DedicatedBytes >= DisplayUsageThresholdBytes
+        ? "独显"
+        : OtherDedicatedBytes >= DisplayUsageThresholdBytes
+            ? "核显/其他"
+            : string.Empty;
+
+    public bool HasPrimaryMemoryLabel => !string.IsNullOrEmpty(PrimaryMemoryLabel);
+
+    public string SecondaryMemoryText => DedicatedBytes >= DisplayUsageThresholdBytes && OtherDedicatedBytes >= DisplayUsageThresholdBytes
+        ? $"其他 {FormatBytes(OtherDedicatedBytes)}"
+        : string.Empty;
+
+    public bool HasSecondaryMemory => !string.IsNullOrEmpty(SecondaryMemoryText);
+
+    public bool IsIgnored => Category == ApplicationCategory.Ignored;
+
+    public string IgnoreActionText => IsIgnored ? "取消忽略" : "忽略";
+
+    public string CategoryLabel => Category switch
+    {
+        ApplicationCategory.Pending => "待处理",
+        ApplicationCategory.Assigned => "已指定",
+        ApplicationCategory.Ignored => "已忽略",
+        ApplicationCategory.Exceptional => "需留意",
+        _ => "运行中",
+    };
+
     public string RelatedProcessesHeader => $"相关进程（{ProcessCount}）";
+
+    public void EnsureIconLoaded(AppIconService? iconService)
+    {
+        if (_iconRequested || iconService is null || !HasReadablePath)
+        {
+            return;
+        }
+
+        _iconRequested = true;
+        string path = ExecutablePath;
+        if (iconService.TryGetCached(path, out ImageSource? cached))
+        {
+            AppIcon = cached;
+            return;
+        }
+
+        _ = LoadIconAsync(iconService, path);
+    }
+
+    private async Task LoadIconAsync(AppIconService iconService, string path)
+    {
+        ImageSource? icon = await iconService.GetIconAsync(path).ConfigureAwait(false);
+        if (icon is null)
+        {
+            return;
+        }
+
+        if (Application.Current?.Dispatcher is { } dispatcher)
+        {
+            await dispatcher.InvokeAsync(() => AppIcon = icon);
+        }
+        else
+        {
+            AppIcon = icon;
+        }
+    }
 
     public void Update(ExecutableGpuUsage source, IReadOnlyList<GpuAdapterInfo> adapters)
     {
@@ -130,11 +243,13 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
         {
             PreferenceTargets = nextPreferenceTargets;
         }
+
         SelectedPreferenceTarget = PreferenceTargets.FirstOrDefault(target =>
                 string.Equals(target.ExecutablePath, selectedTargetPath, StringComparison.OrdinalIgnoreCase))
             ?? PreferenceTargets.FirstOrDefault(target =>
                 string.Equals(target.ExecutablePath, source.ExecutablePath, StringComparison.OrdinalIgnoreCase))
             ?? (PreferenceTargets.Count > 0 ? PreferenceTargets[0] : null);
+
         string[] preferenceDescriptions = PreferenceTargets
             .Select(target => FormatPreference(target.Rule, adapters))
             .Distinct(StringComparer.Ordinal)
@@ -145,6 +260,18 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
             1 => preferenceDescriptions[0],
             _ => $"多个 EXE：{preferenceDescriptions.Length} 种规则",
         };
+        string[] shortPreferenceDescriptions = PreferenceTargets
+            .Select(target => FormatShortPreference(target.Rule, adapters))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        PreferenceShortSummary = shortPreferenceDescriptions.Length switch
+        {
+            0 => "Windows 决定",
+            1 => shortPreferenceDescriptions[0],
+            _ => $"多个 EXE：{shortPreferenceDescriptions.Length} 种规则",
+        };
+        PreferenceBadgeTone = ResolvePreferenceTone(PreferenceTargets, source.Category, adapters);
+
         DedicatedBytes = highPerformanceAdapter is not null
             && source.AdapterUsages.TryGetValue(highPerformanceAdapter.Value, out AggregatedAdapterUsage? highUsage)
             && IsMeaningfulUsage(highUsage)
@@ -167,16 +294,24 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
         ProcessDetails = $"{source.Processes.Count} 个相关进程（按进程树归组）\nPID：{string.Join("、", source.Processes.Select(static process => process.ProcessId))}";
         RowStatus = FormatStatus(source);
 
-        List<(string Name, AggregatedAdapterUsage Usage)> active = source.AdapterUsages
+        List<(string Name, GpuAdapterRole Role, AggregatedAdapterUsage Usage)> active = source.AdapterUsages
             .Where(pair => IsDisplayableAdapter(pair.Key, adapterById)
                 && IsMeaningfulUsage(pair.Value))
             .OrderByDescending(static pair => pair.Value.DedicatedBytes + pair.Value.SharedBytes)
-            .Select(pair => (
-                adapterById.TryGetValue(pair.Key, out GpuAdapterInfo? adapter)
-                    ? adapter.Name
-                    : $"未知适配器 LUID {pair.Key.LuidHighPart:X8}:{pair.Key.LuidLowPart:X8}",
-                pair.Value))
+            .Select(pair =>
+            {
+                bool found = adapterById.TryGetValue(pair.Key, out GpuAdapterInfo? adapter);
+                return (
+                    found ? adapter!.Name : $"未知适配器 LUID {pair.Key.LuidHighPart:X8}:{pair.Key.LuidLowPart:X8}",
+                    found ? adapter!.Role : GpuAdapterRole.Unknown,
+                    pair.Value);
+            })
             .ToList();
+
+        HasGpuActivity = active.Count > 0;
+        UsesDiscreteGpu = DedicatedBytes >= DisplayUsageThresholdBytes
+            || active.Any(static item => item.Role == GpuAdapterRole.DiscreteOrHighPerformance);
+
         ActualGpu = active.Count switch
         {
             0 => "尚未检测到 GPU 活动",
@@ -186,6 +321,14 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
         ActualGpuTable = active.Count == 0
             ? "无 GPU 活动"
             : string.Join("\n", active.Select(static item => item.Name));
+        PrimaryGpuName = active.Count == 0 ? "无 GPU 活动" : active[0].Name;
+        SecondaryGpuText = active.Count <= 1
+            ? string.Empty
+            : active.Count == 2
+                ? $"+ {active[1].Name}"
+                : $"+ 另 {active.Count - 1} 张 GPU";
+        HasSecondaryGpu = active.Count > 1;
+
         AdapterUsageDetails = active.Count == 0
             ? "当前样本没有可显示的适配器占用。"
             : string.Join(
@@ -196,17 +339,34 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
             item.Name,
             $"专用 {FormatBytes(item.Usage.DedicatedBytes)}",
             $"共享 {FormatBytes(item.Usage.SharedBytes)}",
-            FormatEngine(item.Usage))).ToList();
+            FormatEngine(item.Usage),
+            item.Role == GpuAdapterRole.DiscreteOrHighPerformance,
+            item.Role == GpuAdapterRole.DiscreteOrHighPerformance
+                ? "高性能独显"
+                : item.Role == GpuAdapterRole.IntegratedOrPowerSaving
+                    ? "节能核显"
+                    : "显卡")).ToList();
         MissingSamples = 0;
+
         OnPropertyChanged(nameof(HasReadablePath));
         OnPropertyChanged(nameof(HasMultipleProcesses));
         OnPropertyChanged(nameof(GroupDisplayName));
+        OnPropertyChanged(nameof(ProcessCountBadge));
+        OnPropertyChanged(nameof(FallbackInitial));
         OnPropertyChanged(nameof(DedicatedDisplay));
         OnPropertyChanged(nameof(OtherDedicatedDisplay));
         OnPropertyChanged(nameof(SharedDisplay));
         OnPropertyChanged(nameof(PeakDisplay));
         OnPropertyChanged(nameof(TotalDedicatedBytes));
         OnPropertyChanged(nameof(MemorySummary));
+        OnPropertyChanged(nameof(PrimaryMemoryValue));
+        OnPropertyChanged(nameof(PrimaryMemoryLabel));
+        OnPropertyChanged(nameof(HasPrimaryMemoryLabel));
+        OnPropertyChanged(nameof(SecondaryMemoryText));
+        OnPropertyChanged(nameof(HasSecondaryMemory));
+        OnPropertyChanged(nameof(IsIgnored));
+        OnPropertyChanged(nameof(IgnoreActionText));
+        OnPropertyChanged(nameof(CategoryLabel));
         OnPropertyChanged(nameof(HasMultiplePreferenceTargets));
         OnPropertyChanged(nameof(RelatedProcessesHeader));
     }
@@ -224,10 +384,56 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
 
     public bool MatchesSearch(string searchText) => DisplayName.Contains(searchText, StringComparison.OrdinalIgnoreCase)
         || ExecutablePath.Contains(searchText, StringComparison.OrdinalIgnoreCase)
+        || ActualGpu.Contains(searchText, StringComparison.OrdinalIgnoreCase)
+        || PreferenceSummary.Contains(searchText, StringComparison.OrdinalIgnoreCase)
         || Processes.Any(process => process.DisplayName.Contains(searchText, StringComparison.OrdinalIgnoreCase)
             || process.ProcessName.Contains(searchText, StringComparison.OrdinalIgnoreCase)
             || process.ExecutablePath.Contains(searchText, StringComparison.OrdinalIgnoreCase)
             || process.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture).Contains(searchText, StringComparison.OrdinalIgnoreCase));
+
+    private static PreferenceBadgeTone ResolvePreferenceTone(
+        IReadOnlyList<PreferenceTargetViewModel> targets,
+        ApplicationCategory category,
+        IReadOnlyList<GpuAdapterInfo> adapters)
+    {
+        if (category == ApplicationCategory.Exceptional)
+        {
+            return PreferenceBadgeTone.Warning;
+        }
+
+        if (targets.Count == 0)
+        {
+            return PreferenceBadgeTone.Default;
+        }
+
+        PreferenceBadgeTone[] tones = targets
+            .Select(target => ResolveSingleRuleTone(target.Rule, adapters))
+            .Distinct()
+            .ToArray();
+        if (tones.Length > 1)
+        {
+            return PreferenceBadgeTone.Multiple;
+        }
+
+        return tones[0];
+    }
+
+    private static PreferenceBadgeTone ResolveSingleRuleTone(GpuPreferenceRule rule, IReadOnlyList<GpuAdapterInfo> adapters) => rule.Kind switch
+    {
+        GpuPreferenceKind.GenericHighPerformance => PreferenceBadgeTone.Discrete,
+        GpuPreferenceKind.GenericPowerSaving => PreferenceBadgeTone.Integrated,
+        GpuPreferenceKind.SpecificAdapter => adapters
+            .Where(adapter => SpecificAdapterKey.Matches(adapter.SpecificAdapterKey, rule.SpecificAdapterKey))
+            .Select(static adapter => adapter.Role switch
+            {
+                GpuAdapterRole.DiscreteOrHighPerformance => PreferenceBadgeTone.Discrete,
+                GpuAdapterRole.IntegratedOrPowerSaving => PreferenceBadgeTone.Integrated,
+                _ => PreferenceBadgeTone.Specific,
+            })
+            .FirstOrDefault(PreferenceBadgeTone.Specific),
+        GpuPreferenceKind.NoRule or GpuPreferenceKind.WindowsDecides => PreferenceBadgeTone.Default,
+        _ => PreferenceBadgeTone.Warning,
+    };
 
     private static List<ProcessRowViewModel> BuildProcessRows(
         ExecutableGpuUsage source,
@@ -329,6 +535,38 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
         _ => "未知或部分可识别规则",
     };
 
+    private static string FormatShortPreference(GpuPreferenceRule rule, IReadOnlyList<GpuAdapterInfo> adapters) => rule.Kind switch
+    {
+        GpuPreferenceKind.NoRule or GpuPreferenceKind.WindowsDecides => "Windows 决定",
+        GpuPreferenceKind.GenericPowerSaving => "通用节能",
+        GpuPreferenceKind.GenericHighPerformance => "通用高性能",
+        GpuPreferenceKind.SpecificAdapter => adapters
+            .Where(adapter => SpecificAdapterKey.Matches(adapter.SpecificAdapterKey, rule.SpecificAdapterKey))
+            .Select(static adapter =>
+            {
+                string compact = CompactAdapterName(adapter.Name);
+                return adapter.Role switch
+                {
+                    GpuAdapterRole.DiscreteOrHighPerformance => $"独显 · {compact}",
+                    GpuAdapterRole.IntegratedOrPowerSaving => $"核显 · {compact}",
+                    _ => $"指定 · {compact}",
+                };
+            })
+            .FirstOrDefault() ?? "指定适配器",
+        _ => "需留意规则",
+    };
+
+    private static string CompactAdapterName(string name)
+    {
+        string result = name
+            .Replace("NVIDIA GeForce ", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace("AMD Radeon(TM) ", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace("AMD Radeon ", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace("Intel(R) ", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Trim();
+        return string.IsNullOrWhiteSpace(result) ? name : result;
+    }
+
     private static string FormatStatus(ExecutableGpuUsage source)
     {
         if (!source.IsPathAccessible)
@@ -409,7 +647,9 @@ public sealed record AdapterUsageDetailViewModel(
     string Name,
     string DedicatedMemory,
     string SharedMemory,
-    string Engine);
+    string Engine,
+    bool IsHighPerformance = false,
+    string RoleLabel = "显卡");
 
 public sealed record PreferenceTargetViewModel(
     string ExecutablePath,

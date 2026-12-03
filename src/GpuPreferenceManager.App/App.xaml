@@ -5,8 +5,10 @@
   <Application.Resources>
     <ResourceDictionary>
       <ResourceDictionary.MergedDictionaries>
-        <ui:ThemesDictionary Theme="Light" />
+        <ui:ThemesDictionary Theme="Dark" />
         <ui:ControlsDictionary />
+        <ResourceDictionary Source="pack://application:,,,/GpuPreferenceManager;component/Themes/DarkTokens.xaml" />
+        <ResourceDictionary Source="pack://application:,,,/GpuPreferenceManager;component/Themes/AppStyles.xaml" />
       </ResourceDictionary.MergedDictionaries>
     </ResourceDictionary>
   </Application.Resources>

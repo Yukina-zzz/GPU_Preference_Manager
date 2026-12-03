@@ -1,5 +1,7 @@
 using System.IO;
 using System.Windows;
+using GpuPreferenceManager.App.Services;
+using GpuPreferenceManager.App.Theming;
 using GpuPreferenceManager.App.ViewModels;
 using GpuPreferenceManager.Core.Adapters;
 using GpuPreferenceManager.Core.Registry;
@@ -11,7 +13,6 @@ using GpuPreferenceManager.Windows.Processes;
 using GpuPreferenceManager.Windows.Registry;
 using GpuPreferenceManager.Windows.Storage;
 using Serilog.Core;
-using Wpf.Ui.Appearance;
 
 namespace GpuPreferenceManager.App;
 
@@ -23,6 +24,7 @@ public partial class App : Application, IDisposable
     private Logger? _logger;
     private GpuPreferenceChangeService? _changes;
     private RollbackService? _rollback;
+    private ThemeManager? _themeManager;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -34,18 +36,10 @@ public partial class App : Application, IDisposable
             _logger = DiagnosticLogging.CreateLogger("app");
             SettingsService settingsService = new(paths);
             AppSettings settings = await settingsService.LoadAsync(CancellationToken.None);
-            ApplicationTheme theme = settings.Theme.ToUpperInvariant() switch
-            {
-                "DARK" => ApplicationTheme.Dark,
-                "LIGHT" => ApplicationTheme.Light,
-                _ => ApplicationThemeManager.GetSystemTheme() switch
-                {
-                    SystemTheme.Dark => ApplicationTheme.Dark,
-                    SystemTheme.HCWhite or SystemTheme.HCBlack or SystemTheme.HC1 or SystemTheme.HC2 => ApplicationTheme.HighContrast,
-                    _ => ApplicationTheme.Light,
-                },
-            };
-            ApplicationThemeManager.Apply(theme);
+
+            _themeManager = new();
+            _themeManager.ApplyMode(settings.Theme);
+
             WindowsGpuPreferenceRegistry registry = new();
             SqliteHistoryStore history = new(paths);
             await history.InitializeAsync(CancellationToken.None);
@@ -71,6 +65,8 @@ public partial class App : Application, IDisposable
             _changes = new(registry, history, backup, () => inventory.Adapters.Count > 0 ? inventory.Adapters : startupAdapters);
             _rollback = new(registry, history, backup);
             await _rollback.RecoverPendingTransactionsAsync(CancellationToken.None);
+
+            AppIconService iconService = new(paths);
             MainViewModel viewModel = new(
                 inventory,
                 _changes,
@@ -79,8 +75,14 @@ public partial class App : Application, IDisposable
                 ignored,
                 settingsService,
                 new DiagnosticsExportService(paths, registry, adapterEnumerator),
-                settings);
-            MainWindow window = new(viewModel);
+                settings,
+                iconService,
+                mode => _themeManager.ApplyMode(mode, MainWindow),
+                paths.Root,
+                () => _themeManager.IsDarkTheme);
+            _themeManager.ThemeChanged += (_, _) => viewModel.SyncEffectiveThemeState();
+
+            MainWindow window = new(viewModel, _themeManager);
             MainWindow = window;
             window.Show();
         }
@@ -104,6 +106,7 @@ public partial class App : Application, IDisposable
 
     public void Dispose()
     {
+        _themeManager?.Dispose();
         _rollback?.Dispose();
         _changes?.Dispose();
         _logger?.Dispose();

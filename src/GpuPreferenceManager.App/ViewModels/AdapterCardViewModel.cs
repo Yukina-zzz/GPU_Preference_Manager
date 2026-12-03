@@ -47,13 +47,21 @@ public sealed class AdapterCardViewModel : ObservableObject
                         ? "节能 GPU"
                         : "图形适配器";
 
-    public string RoleSource => Source.RoleSource == AdapterRoleSource.UserOverride
-        ? "角色来源：本软件手动指定"
-        : Source.Role is GpuAdapterRole.DiscreteOrHighPerformance or GpuAdapterRole.IntegratedOrPowerSaving
-            ? "角色来源：自动判断"
-            : "角色来源：尚未确定";
+    public bool IsHighPerformanceRole => Source.Role == GpuAdapterRole.DiscreteOrHighPerformance;
 
-    public string Memory => $"专用显存 {FormatBytes(Source.DedicatedVideoMemoryBytes)}  ·  共享内存上限 {FormatBytes(Source.SharedSystemMemoryBytes)}";
+    public bool IsIntegratedRole => Source.Role == GpuAdapterRole.IntegratedOrPowerSaving;
+
+    public string RoleSource => Source.RoleSource == AdapterRoleSource.UserOverride
+        ? "本软件手动指定"
+        : Source.Role is GpuAdapterRole.DiscreteOrHighPerformance or GpuAdapterRole.IntegratedOrPowerSaving
+            ? "系统自动识别"
+            : "尚未确定";
+
+    public string DedicatedMemoryShort => FormatBytes(Source.DedicatedVideoMemoryBytes);
+
+    public string SharedMemoryShort => FormatBytes(Source.SharedSystemMemoryBytes);
+
+    public string Memory => $"专用显存 {DedicatedMemoryShort}  ·  共享内存上限 {SharedMemoryShort}";
 
     public string SpecificAdapter => Source.SpecificAdapterKey.Replace("&", "  /  ", StringComparison.Ordinal);
 

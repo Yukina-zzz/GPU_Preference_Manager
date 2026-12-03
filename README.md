@@ -15,9 +15,10 @@ GPU Preference Manager 是面向 Windows 11 混合显卡环境的 WPF 桌面工�
 
 - 通过 DXGI 枚举适配器、LUID 和真实专用显存；
 - 按应用进程树归组多种 EXE、多个进程、多物理分区和多 GPU 的 PDH 数据；
-- 待处理、已指定、全部占用、忽略、异常、历史、适配器和设置视图；
+- 待处理、已指定、全部占用、忽略、异常、历史、适配器和设置视图，完整支持 Windows 11 深色/浅色主题实时切换与无损高清程序图标显示；
 - 批量设置特定适配器、通用节能、通用高性能或清除偏好；
-- 支持单个程序右键快捷设置，多 EXE 应用会明确选择实际写入目标；
+- 支持右侧应用决策台一键切换偏好以及程序行右键快捷设置，多 EXE 应用会明确选择实际写入目标；
+- 历史与回滚页面支持查看每笔事务改动前后的注册表项明细；
 - 可在本软件内手动修正高性能/节能 GPU 角色，管理适配器排除与恢复，不改写 Windows 全局角色；
 - 写前 UTF-16 `.reg` 备份、写后精确读取校验、失败补偿；
 - 首次 baseline、事务历史、撤销、冲突检测、回滚到节点和恢复 baseline；
@@ -67,7 +68,7 @@ dotnet test -c Release --no-build
 .\scripts\publish.ps1
 ```
 
-脚本生成 `artifacts\release\GpuPreferenceManager-0.9.0-win-x64-portable.zip` 和 `GpuPreferenceManager-0.9.0-win-x64-single.exe`。两者均为自包含 win-x64 发布且关闭裁剪。
+脚本生成 `artifacts\release\GpuPreferenceManager-1.0.0-win-x64-portable.zip` 和 `GpuPreferenceManager-1.0.0-win-x64-single.exe`。两者均为自包含 win-x64 发布且关闭裁剪。
 
 ## 项目文档
 
@@ -78,4 +79,4 @@ dotnet test -c Release --no-build
 
 ## 当前版本
 
-版本为 0.9.0。显卡角色和排除状态现在可以在本软件中手动修正；程序列表支持按具体 EXE 右键快捷设置，右键操作期间不会被采样刷新打断。右侧详情改为分区卡片布局，GPU、偏好、进程和采样信息更紧凑。适配器仍只在程序启动时枚举。
+版本为 1.0.0。已修复 Windows 11 深色主题白底白字与程序图标失真问题，并基于一体化 Fluent 框架全面重构了前端界面：新增深浅双主题语义令牌与即时切换、侧边栏分类实时计数、右侧应用详情一键偏好决策台、历史事务变更明细预览、高清 PNG 图标缓存及交互式采样间隔设置。适配器仍只在程序启动时枚举。

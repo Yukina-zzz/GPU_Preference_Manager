@@ -2,6 +2,9 @@ name: Release
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
 
 permissions:
   contents: write
@@ -28,10 +31,14 @@ jobs:
           $project = [xml](Get-Content 'src/GpuPreferenceManager.App/GpuPreferenceManager.App.csproj')
           $version = [string]$project.Project.PropertyGroup.Version
           if ([string]::IsNullOrWhiteSpace($version)) { throw '项目版本号为空。' }
+          $expectedTag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "推送的标签 $env:GITHUB_REF_NAME 与项目版本 $expectedTag 不一致。"
+          }
           $notes = "docs/releases/v$version.md"
           if (-not (Test-Path $notes)) { throw "缺少发布说明：$notes" }
           "version=$version" >> $env:GITHUB_OUTPUT
-          "tag=v$version" >> $env:GITHUB_OUTPUT
+          "tag=$expectedTag" >> $env:GITHUB_OUTPUT
           "notes=$notes" >> $env:GITHUB_OUTPUT
 
       - run: dotnet restore --locked-mode

@@ -1,9 +1,13 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
 using System.Windows;
 using System.Windows.Data;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using GpuPreferenceManager.App.Services;
+using GpuPreferenceManager.App.Theming;
 using GpuPreferenceManager.Core.Adapters;
 using GpuPreferenceManager.Core.Applications;
 using GpuPreferenceManager.Core.History;
@@ -21,13 +25,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly IIgnoredApplicationStore _ignored;
     private readonly SettingsService _settingsService;
     private readonly DiagnosticsExportService _diagnostics;
+    private readonly AppIconService? _iconService;
+    private readonly Action<string>? _applyTheme;
+    private readonly Func<bool>? _isDarkThemeProvider;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Dictionary<string, ApplicationRowViewModel> _rowMap = new(StringComparer.OrdinalIgnoreCase);
+    private CancellationTokenSource? _monitorLoopCts;
     private Task? _monitorTask;
     private AppSettings _settings;
     private IReadOnlyList<ExecutableGpuUsage> _lastSnapshot = [];
     private IReadOnlyList<ExecutableGpuUsage>? _deferredContextMenuSnapshot;
     private bool _isRowContextMenuOpen;
+    private bool _isUpdatingSettingsControl;
 
     [ObservableProperty]
     private bool _isPaused;
@@ -39,10 +48,16 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private string _searchText = string.Empty;
 
     [ObservableProperty]
+    private int _selectedNavIndex;
+
+    [ObservableProperty]
     private ApplicationRowViewModel? _selectedItem;
 
     [ObservableProperty]
     private HistoryEntry? _selectedHistory;
+
+    [ObservableProperty]
+    private bool _isLoadingHistoryItems;
 
     [ObservableProperty]
     private int _selectedCount;
@@ -51,7 +66,40 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private bool _hasWritableSelection;
 
     [ObservableProperty]
+    private int _pendingCount;
+
+    [ObservableProperty]
+    private int _assignedCount;
+
+    [ObservableProperty]
+    private int _allCount;
+
+    [ObservableProperty]
+    private int _ignoredCount;
+
+    [ObservableProperty]
+    private int _exceptionalCount;
+
+    [ObservableProperty]
+    private int _discreteActiveCount;
+
+    [ObservableProperty]
+    private int _activeAdapterCount;
+
+    [ObservableProperty]
     private int _excludedAdapterCount;
+
+    [ObservableProperty]
+    private string _discreteGpuSummary = "检测中…";
+
+    [ObservableProperty]
+    private string _integratedGpuSummary = "检测中…";
+
+    [ObservableProperty]
+    private bool _hasDiscreteGpu;
+
+    [ObservableProperty]
+    private bool _hasIntegratedGpu;
 
     [ObservableProperty]
     private int _usageFilterIndex;
@@ -65,6 +113,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     [ObservableProperty]
     private double _customFilterMinimumMiB = 10;
 
+    [ObservableProperty]
+    private string _selectedThemeMode = "System";
+
+    [ObservableProperty]
+    private bool _isDarkTheme = true;
+
+    [ObservableProperty]
+    private int _samplingIntervalSeconds = 1;
+
     public MainViewModel(
         IApplicationInventoryService inventory,
         IGpuPreferenceChangeService changes,
@@ -73,7 +130,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         IIgnoredApplicationStore ignored,
         SettingsService settingsService,
         DiagnosticsExportService diagnostics,
-        AppSettings settings)
+        AppSettings settings,
+        AppIconService? iconService = null,
+        Action<string>? applyTheme = null,
+        string? dataDirectoryPath = null,
+        Func<bool>? isDarkThemeProvider = null)
     {
         _inventory = inventory;
         _changes = changes;
@@ -83,12 +144,25 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _settingsService = settingsService;
         _diagnostics = diagnostics;
         _settings = settings;
+        _iconService = iconService;
+        _applyTheme = applyTheme;
+        _isDarkThemeProvider = isDarkThemeProvider;
+        DataDirectoryPath = string.IsNullOrWhiteSpace(dataDirectoryPath)
+            ? ApplicationDataPaths.CreateDefault().Root
+            : dataDirectoryPath;
+
+        _isUpdatingSettingsControl = true;
+        _selectedThemeMode = ThemeManager.NormalizeMode(settings.Theme);
+        _samplingIntervalSeconds = Math.Clamp(settings.SamplingIntervalSeconds, 1, 10);
+        _isDarkTheme = isDarkThemeProvider?.Invoke() ?? !string.Equals(_selectedThemeMode, "Light", StringComparison.OrdinalIgnoreCase);
+        _isUpdatingSettingsControl = false;
 
         PendingRows = CreateView(ApplicationCategory.Pending);
         AssignedRows = CreateView(ApplicationCategory.Assigned);
         AllRows = CreateView(null);
         IgnoredRows = CreateView(ApplicationCategory.Ignored);
         ExceptionalRows = CreateView(ApplicationCategory.Exceptional);
+
         ApplyIntegratedCommand = new AsyncRelayCommand(
             () => ApplySpecificAsync(GpuAdapterRole.IntegratedOrPowerSaving),
             () => CanApplySpecific(GpuAdapterRole.IntegratedOrPowerSaving));
@@ -100,9 +174,51 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         ClearPreferenceCommand = new AsyncRelayCommand(() => ApplyAsync(GpuPreferenceTarget.WindowsDecides, null), CanApplyGeneric);
         IgnoreCommand = new AsyncRelayCommand(() => SetIgnoredAsync(true), HasSelection);
         UnignoreCommand = new AsyncRelayCommand(() => SetIgnoredAsync(false), HasSelection);
+
+        QuickApplyIntegratedCommand = new AsyncRelayCommand(
+            () => ApplyForSelectedItemAsync(SinglePreferenceAction.SpecificPowerSaving),
+            () => CanApplyForSelectedItem(SinglePreferenceAction.SpecificPowerSaving));
+        QuickApplyDiscreteCommand = new AsyncRelayCommand(
+            () => ApplyForSelectedItemAsync(SinglePreferenceAction.SpecificHighPerformance),
+            () => CanApplyForSelectedItem(SinglePreferenceAction.SpecificHighPerformance));
+        QuickApplyPowerSavingCommand = new AsyncRelayCommand(
+            () => ApplyForSelectedItemAsync(SinglePreferenceAction.GenericPowerSaving),
+            () => CanApplyForSelectedItem(SinglePreferenceAction.GenericPowerSaving));
+        QuickApplyHighPerformanceCommand = new AsyncRelayCommand(
+            () => ApplyForSelectedItemAsync(SinglePreferenceAction.GenericHighPerformance),
+            () => CanApplyForSelectedItem(SinglePreferenceAction.GenericHighPerformance));
+        QuickClearPreferenceCommand = new AsyncRelayCommand(
+            () => ApplyForSelectedItemAsync(SinglePreferenceAction.WindowsDecides),
+            () => CanApplyForSelectedItem(SinglePreferenceAction.WindowsDecides));
+        QuickToggleIgnoreCommand = new AsyncRelayCommand(
+            ToggleIgnoreForSelectedItemAsync,
+            () => SelectedItem is not null);
+
+        SelectAllCurrentViewCommand = new RelayCommand(SelectAllInCurrentView);
+        ClearSelectionCommand = new RelayCommand(ClearAllSelection, HasSelection);
+        ClearSearchCommand = new RelayCommand(() => SearchText = string.Empty);
+        CopyTextCommand = new RelayCommand<string>(CopyText);
+        OpenContainingFolderCommand = new RelayCommand<string>(OpenContainingFolder, CanOpenContainingFolder);
+        OpenDataDirectoryCommand = new RelayCommand(OpenDataDirectory);
+        ToggleQuickThemeCommand = new RelayCommand(ToggleQuickTheme);
+        SetThemeModeCommand = new RelayCommand<string>(mode =>
+        {
+            if (!string.IsNullOrWhiteSpace(mode))
+            {
+                SelectedThemeMode = ThemeManager.NormalizeMode(mode);
+            }
+        });
+        SetSamplingIntervalCommand = new RelayCommand<int>(seconds =>
+        {
+            if (seconds is >= 1 and <= 10)
+            {
+                SamplingIntervalSeconds = seconds;
+            }
+        });
+
         RefreshHistoryCommand = new AsyncRelayCommand(RefreshHistoryAsync);
-        UndoLatestCommand = new AsyncRelayCommand(UndoLatestAsync);
-        RollbackToSelectedCommand = new AsyncRelayCommand(RollbackToSelectedAsync);
+        UndoLatestCommand = new AsyncRelayCommand(UndoLatestAsync, () => CanUndoLatest);
+        RollbackToSelectedCommand = new AsyncRelayCommand(RollbackToSelectedAsync, () => CanRollbackToSelected);
         RestoreBaselineCommand = new AsyncRelayCommand(RestoreBaselineAsync);
         ExportDiagnosticsCommand = new AsyncRelayCommand(ExportDiagnosticsAsync);
         ExcludeAdapterCommand = new AsyncRelayCommand<AdapterCardViewModel>(
@@ -130,6 +246,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     public ObservableCollection<HistoryEntry> History { get; } = [];
 
+    public ObservableCollection<TransactionItemState> SelectedHistoryItems { get; } = [];
+
     public ICollectionView PendingRows { get; }
 
     public ICollectionView AssignedRows { get; }
@@ -139,6 +257,107 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public ICollectionView IgnoredRows { get; }
 
     public ICollectionView ExceptionalRows { get; }
+
+    public ICollectionView CurrentApplicationView => SelectedNavIndex switch
+    {
+        1 => AssignedRows,
+        2 => AllRows,
+        3 => IgnoredRows,
+        4 => ExceptionalRows,
+        _ => PendingRows,
+    };
+
+    public bool IsApplicationPage => SelectedNavIndex is >= 0 and <= 4;
+
+    public bool IsHistoryPage => SelectedNavIndex == 5;
+
+    public bool IsAdaptersPage => SelectedNavIndex == 6;
+
+    public bool IsSettingsPage => SelectedNavIndex == 7;
+
+    public string CurrentPageTitle => SelectedNavIndex switch
+    {
+        0 => "待处理应用",
+        1 => "已指定偏好",
+        2 => "全部 GPU 占用",
+        3 => "已忽略列表",
+        4 => "需留意进程",
+        5 => "历史与回滚",
+        6 => "显卡与系统",
+        7 => "偏好与设置",
+        _ => "GPU 偏好管理器",
+    };
+
+    public string CurrentPageSubtitle => SelectedNavIndex switch
+    {
+        0 => "正在使用 GPU、尚未设置明确偏好且未被忽略的常规应用程序。",
+        1 => "已在 Windows 注册表中配置明确 GPU 偏好规则的程序。",
+        2 => "按前台应用与后台进程分区展示实时占用；展开可查看每个子进程 PID 与独立显存。",
+        3 => "仅在本工具中隐藏管理的程序，不会修改 Windows 图形设置或注册表。",
+        4 => "通常为系统或受保护进程（无法读取完整路径）及包含未知字段的规则，不代表显卡异常。",
+        5 => "每次偏好修改都会生成可审计事务并备份注册表，支持一键撤销或回滚至任意节点。",
+        6 => "可在本工具内校准高性能 / 节能 GPU 角色或排除虚拟适配器，不改写 Windows 全局设置。",
+        7 => "配置界面主题、实时采样周期及本地数据与诊断包导出。",
+        _ => string.Empty,
+    };
+
+    public string DataDirectoryPath { get; }
+
+    public bool IsThemeSystem
+    {
+        get => string.Equals(SelectedThemeMode, "System", StringComparison.OrdinalIgnoreCase);
+        set { if (value) SelectedThemeMode = "System"; }
+    }
+
+    public bool IsThemeDark
+    {
+        get => string.Equals(SelectedThemeMode, "Dark", StringComparison.OrdinalIgnoreCase);
+        set { if (value) SelectedThemeMode = "Dark"; }
+    }
+
+    public bool IsThemeLight
+    {
+        get => string.Equals(SelectedThemeMode, "Light", StringComparison.OrdinalIgnoreCase);
+        set { if (value) SelectedThemeMode = "Light"; }
+    }
+
+    public bool IsInterval1
+    {
+        get => SamplingIntervalSeconds == 1;
+        set { if (value) SamplingIntervalSeconds = 1; }
+    }
+
+    public bool IsInterval2
+    {
+        get => SamplingIntervalSeconds == 2;
+        set { if (value) SamplingIntervalSeconds = 2; }
+    }
+
+    public bool IsInterval3
+    {
+        get => SamplingIntervalSeconds == 3;
+        set { if (value) SamplingIntervalSeconds = 3; }
+    }
+
+    public bool IsInterval5
+    {
+        get => SamplingIntervalSeconds == 5;
+        set { if (value) SamplingIntervalSeconds = 5; }
+    }
+
+    public string QuickThemeTooltip => IsDarkTheme ? "切换为浅色主题" : "切换为深色主题";
+
+    public string PauseButtonText => IsPaused ? "已暂停采样 · 点击恢复" : "暂停实时采样";
+
+    public bool HasHistory => History.Count > 0;
+
+    public int HistoryCount => History.Count;
+
+    public bool HasSelectedHistory => SelectedHistory is not null;
+
+    public bool CanUndoLatest => History.Any(static entry => entry.Status == TransactionStatus.Applied);
+
+    public bool CanRollbackToSelected => SelectedHistory is not null;
 
     public IAsyncRelayCommand ApplyIntegratedCommand { get; }
 
@@ -153,6 +372,36 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public IAsyncRelayCommand IgnoreCommand { get; }
 
     public IAsyncRelayCommand UnignoreCommand { get; }
+
+    public IAsyncRelayCommand QuickApplyIntegratedCommand { get; }
+
+    public IAsyncRelayCommand QuickApplyDiscreteCommand { get; }
+
+    public IAsyncRelayCommand QuickApplyPowerSavingCommand { get; }
+
+    public IAsyncRelayCommand QuickApplyHighPerformanceCommand { get; }
+
+    public IAsyncRelayCommand QuickClearPreferenceCommand { get; }
+
+    public IAsyncRelayCommand QuickToggleIgnoreCommand { get; }
+
+    public IRelayCommand SelectAllCurrentViewCommand { get; }
+
+    public IRelayCommand ClearSelectionCommand { get; }
+
+    public IRelayCommand ClearSearchCommand { get; }
+
+    public IRelayCommand<string> CopyTextCommand { get; }
+
+    public IRelayCommand<string> OpenContainingFolderCommand { get; }
+
+    public IRelayCommand OpenDataDirectoryCommand { get; }
+
+    public IRelayCommand ToggleQuickThemeCommand { get; }
+
+    public IRelayCommand<string> SetThemeModeCommand { get; }
+
+    public IRelayCommand<int> SetSamplingIntervalCommand { get; }
 
     public IAsyncRelayCommand RefreshHistoryCommand { get; }
 
@@ -178,8 +427,17 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     public void Start()
     {
-        _monitorTask ??= MonitorAsync(_shutdown.Token);
+        StartMonitorLoop();
         _ = RefreshHistoryAsync();
+    }
+
+    public void SyncEffectiveThemeState()
+    {
+        if (_isDarkThemeProvider is not null)
+        {
+            IsDarkTheme = _isDarkThemeProvider();
+            OnPropertyChanged(nameof(QuickThemeTooltip));
+        }
     }
 
     /// <summary>
@@ -201,6 +459,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _shutdown.Cancel();
+        if (_monitorLoopCts is not null)
+        {
+            await _monitorLoopCts.CancelAsync();
+        }
+
         if (_monitorTask is not null)
         {
             try
@@ -212,6 +475,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             }
         }
 
+        _monitorLoopCts?.Dispose();
         await _inventory.DisposeAsync();
         _shutdown.Dispose();
     }
@@ -226,6 +490,60 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             WindowTop = top,
         };
         await _settingsService.SaveAsync(_settings, CancellationToken.None);
+    }
+
+    partial void OnIsPausedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(PauseButtonText));
+        if (value)
+        {
+            Status = $"已暂停采样 · 当前显示 {Rows.Count} 个程序";
+        }
+    }
+
+    partial void OnSelectedNavIndexChanged(int value)
+    {
+        OnPropertyChanged(nameof(CurrentApplicationView));
+        OnPropertyChanged(nameof(IsApplicationPage));
+        OnPropertyChanged(nameof(IsHistoryPage));
+        OnPropertyChanged(nameof(IsAdaptersPage));
+        OnPropertyChanged(nameof(IsSettingsPage));
+        OnPropertyChanged(nameof(CurrentPageTitle));
+        OnPropertyChanged(nameof(CurrentPageSubtitle));
+    }
+
+    partial void OnSelectedThemeModeChanged(string value)
+    {
+        OnPropertyChanged(nameof(IsThemeSystem));
+        OnPropertyChanged(nameof(IsThemeDark));
+        OnPropertyChanged(nameof(IsThemeLight));
+        if (_isUpdatingSettingsControl)
+        {
+            return;
+        }
+
+        string normalized = ThemeManager.NormalizeMode(value);
+        _applyTheme?.Invoke(normalized);
+        SyncEffectiveThemeState();
+        _ = PersistSettingsAsync(_settings with { Theme = normalized }, $"已切换外观主题：{FormatThemeMode(normalized)}");
+    }
+
+    partial void OnIsDarkThemeChanged(bool value) => OnPropertyChanged(nameof(QuickThemeTooltip));
+
+    partial void OnSamplingIntervalSecondsChanged(int value)
+    {
+        OnPropertyChanged(nameof(IsInterval1));
+        OnPropertyChanged(nameof(IsInterval2));
+        OnPropertyChanged(nameof(IsInterval3));
+        OnPropertyChanged(nameof(IsInterval5));
+        if (_isUpdatingSettingsControl)
+        {
+            return;
+        }
+
+        int clamped = Math.Clamp(value, 1, 10);
+        _ = PersistSettingsAsync(_settings with { SamplingIntervalSeconds = clamped }, $"采样间隔已更新为每 {clamped} 秒。");
+        _ = RestartMonitorLoopAsync();
     }
 
     partial void OnSearchTextChanged(string value)
@@ -265,8 +583,92 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (newValue is not null)
         {
             newValue.IsDetailSelected = true;
+            newValue.EnsureIconLoaded(_iconService);
+        }
+
+        NotifyCommandStates();
+    }
+
+    partial void OnSelectedHistoryChanged(HistoryEntry? value)
+    {
+        OnPropertyChanged(nameof(HasSelectedHistory));
+        OnPropertyChanged(nameof(CanRollbackToSelected));
+        RollbackToSelectedCommand.NotifyCanExecuteChanged();
+        _ = LoadHistoryItemsAsync(value);
+    }
+
+    private void StartMonitorLoop()
+    {
+        if (_monitorTask is not null)
+        {
+            return;
+        }
+
+        _monitorLoopCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+        _monitorTask = MonitorAsync(_monitorLoopCts.Token);
+    }
+
+    private async Task RestartMonitorLoopAsync()
+    {
+        if (_monitorTask is null)
+        {
+            return;
+        }
+
+        CancellationTokenSource? previousCts = _monitorLoopCts;
+        Task? previousTask = _monitorTask;
+        _monitorLoopCts = null;
+        _monitorTask = null;
+
+        if (previousCts is not null)
+        {
+            await previousCts.CancelAsync();
+        }
+
+        if (previousTask is not null)
+        {
+            try
+            {
+                await previousTask;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        previousCts?.Dispose();
+        if (!_shutdown.IsCancellationRequested)
+        {
+            StartMonitorLoop();
         }
     }
+
+    private async Task PersistSettingsAsync(AppSettings updated, string successMessage)
+    {
+        try
+        {
+            _settings = updated;
+            await _settingsService.SaveAsync(updated, CancellationToken.None);
+            OnPropertyChanged(nameof(Settings));
+            Status = successMessage;
+        }
+        catch (Exception exception)
+        {
+            Status = $"保存设置失败：{exception.Message}";
+        }
+    }
+
+    private void ToggleQuickTheme()
+    {
+        SelectedThemeMode = IsDarkTheme ? "Light" : "Dark";
+    }
+
+    private static string FormatThemeMode(string mode) => mode.ToUpperInvariant() switch
+    {
+        "DARK" => "深色模式",
+        "LIGHT" => "浅色模式",
+        _ => "跟随系统",
+    };
 
     private ListCollectionView CreateView(ApplicationCategory? category)
     {
@@ -311,7 +713,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         try
         {
             await foreach (IReadOnlyList<ExecutableGpuUsage> snapshot in _inventory.MonitorAsync(
-                               TimeSpan.FromSeconds(_settings.SamplingIntervalSeconds),
+                               TimeSpan.FromSeconds(Math.Clamp(_settings.SamplingIntervalSeconds, 1, 10)),
                                cancellationToken))
             {
                 if (IsPaused)
@@ -374,22 +776,80 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             }
 
             row.Update(item, _inventory.Adapters);
+            row.EnsureIconLoaded(_iconService);
         }
 
         foreach (ApplicationRowViewModel row in Rows.ToList())
         {
             if (!seen.Contains(row.ExecutablePath) && ++row.MissingSamples >= 2)
             {
+                if (ReferenceEquals(SelectedItem, row))
+                {
+                    SelectedItem = null;
+                }
+
                 Rows.Remove(row);
                 _rowMap.Remove(row.ExecutablePath);
             }
         }
 
         RefreshAdapterCollections();
-
+        UpdateCategoryCounts();
         UpdateSelectionState();
-        Status = $"运行中 · {DateTimeOffset.Now:T} · {Rows.Count} 个程序";
+        Status = $"实时监控中 · {DateTimeOffset.Now:T} · {Rows.Count} 个程序";
         NotifyCommandStates();
+    }
+
+    private void UpdateCategoryCounts()
+    {
+        int pending = 0;
+        int assigned = 0;
+        int all = 0;
+        int ignored = 0;
+        int exceptional = 0;
+        int discreteActive = 0;
+
+        foreach (ApplicationRowViewModel row in Rows)
+        {
+            if (row.UsesDiscreteGpu)
+            {
+                discreteActive++;
+            }
+
+            if (!MatchesUsageFilter(row))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(SearchText) && !row.MatchesSearch(SearchText))
+            {
+                continue;
+            }
+
+            all++;
+            switch (row.Category)
+            {
+                case ApplicationCategory.Pending:
+                    pending++;
+                    break;
+                case ApplicationCategory.Assigned:
+                    assigned++;
+                    break;
+                case ApplicationCategory.Ignored:
+                    ignored++;
+                    break;
+                case ApplicationCategory.Exceptional:
+                    exceptional++;
+                    break;
+            }
+        }
+
+        PendingCount = pending;
+        AssignedCount = assigned;
+        AllCount = all;
+        IgnoredCount = ignored;
+        ExceptionalCount = exceptional;
+        DiscreteActiveCount = discreteActive;
     }
 
     private void RefreshAdapterCollections()
@@ -417,6 +877,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 AdapterCards.Add(card);
             }
         }
+
+        ActiveAdapterCount = AdapterCards.Count;
+        GpuAdapterInfo? discrete = Adapters.FirstOrDefault(static item => item.Role == GpuAdapterRole.DiscreteOrHighPerformance && item.IsAssignable);
+        GpuAdapterInfo? integrated = Adapters.FirstOrDefault(static item => item.Role == GpuAdapterRole.IntegratedOrPowerSaving && item.IsAssignable);
+        HasDiscreteGpu = discrete is not null;
+        HasIntegratedGpu = integrated is not null;
+        DiscreteGpuSummary = discrete?.Name ?? "未识别唯一可分配独显";
+        IntegratedGpuSummary = integrated?.Name ?? "未识别唯一可分配核显";
     }
 
     private bool MatchesUsageFilter(ApplicationRowViewModel row) => UsageFilterIndex switch
@@ -431,6 +899,84 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private long CustomFilterThresholdBytes => double.IsFinite(CustomFilterMinimumMiB)
         ? checked((long)(Math.Clamp(CustomFilterMinimumMiB, 0, 1024 * 1024) * 1024 * 1024))
         : 0;
+
+    private void SelectAllInCurrentView()
+    {
+        foreach (object item in CurrentApplicationView)
+        {
+            if (item is ApplicationRowViewModel row)
+            {
+                row.IsSelected = true;
+            }
+        }
+    }
+
+    private void ClearAllSelection()
+    {
+        foreach (ApplicationRowViewModel row in Rows)
+        {
+            row.IsSelected = false;
+        }
+    }
+
+    private void CopyText(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(text);
+            Status = "已复制到剪贴板。";
+        }
+        catch (Exception exception)
+        {
+            Status = $"复制失败：{exception.Message}";
+        }
+    }
+
+    private static bool CanOpenContainingFolder(string? executablePath) =>
+        !string.IsNullOrWhiteSpace(executablePath)
+        && !executablePath.StartsWith("<pid:", StringComparison.Ordinal)
+        && File.Exists(executablePath);
+
+    private void OpenContainingFolder(string? executablePath)
+    {
+        if (!CanOpenContainingFolder(executablePath))
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{executablePath}\"")
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception exception)
+        {
+            Status = $"打开文件位置失败：{exception.Message}";
+        }
+    }
+
+    private void OpenDataDirectory()
+    {
+        try
+        {
+            Directory.CreateDirectory(DataDirectoryPath);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{DataDirectoryPath}\"")
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception exception)
+        {
+            Status = $"打开数据目录失败：{exception.Message}";
+        }
+    }
 
     private async Task ApplySpecificAsync(GpuAdapterRole role)
     {
@@ -454,6 +1000,30 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         ChangeResult result = await _changes.ApplyPreferenceAsync(paths, target, key, CancellationToken.None);
         Status = result.Message;
         await RefreshHistoryAsync();
+    }
+
+    private Task ApplyForSelectedItemAsync(SinglePreferenceAction action)
+    {
+        if (SelectedItem is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        return ApplySinglePreferenceAsync(new(SelectedItem, SelectedItem.EffectivePreferencePath, action));
+    }
+
+    private bool CanApplyForSelectedItem(SinglePreferenceAction action) =>
+        SelectedItem is not null
+        && CanApplySinglePreference(new(SelectedItem, SelectedItem.EffectivePreferencePath, action));
+
+    private Task ToggleIgnoreForSelectedItemAsync()
+    {
+        if (SelectedItem is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        return SetSingleIgnoredAsync(new(SelectedItem, !SelectedItem.IsIgnored));
     }
 
     private async Task ApplySinglePreferenceAsync(SinglePreferenceRequest? request)
@@ -667,11 +1237,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         IReadOnlyList<HistoryEntry> entries = await _history.QueryAsync(CancellationToken.None);
         void ApplyEntries()
         {
+            long? selectedId = SelectedHistory?.Id;
             History.Clear();
             foreach (HistoryEntry entry in entries)
             {
                 History.Add(entry);
             }
+
+            SelectedHistory = selectedId is not null
+                ? History.FirstOrDefault(entry => entry.Id == selectedId)
+                : History.FirstOrDefault();
+            OnPropertyChanged(nameof(HasHistory));
+            OnPropertyChanged(nameof(HistoryCount));
+            OnPropertyChanged(nameof(CanUndoLatest));
+            UndoLatestCommand.NotifyCanExecuteChanged();
         }
 
         if (Application.Current?.Dispatcher is { } dispatcher)
@@ -681,6 +1260,47 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         else
         {
             ApplyEntries();
+        }
+    }
+
+    private async Task LoadHistoryItemsAsync(HistoryEntry? entry)
+    {
+        if (entry is null)
+        {
+            SelectedHistoryItems.Clear();
+            return;
+        }
+
+        IsLoadingHistoryItems = true;
+        try
+        {
+            IReadOnlyList<TransactionItemState> items = await _history.GetItemsAsync(entry.Id, CancellationToken.None);
+            void ApplyItems()
+            {
+                if (SelectedHistory?.Id != entry.Id)
+                {
+                    return;
+                }
+
+                SelectedHistoryItems.Clear();
+                foreach (TransactionItemState item in items)
+                {
+                    SelectedHistoryItems.Add(item);
+                }
+            }
+
+            if (Application.Current?.Dispatcher is { } dispatcher)
+            {
+                await dispatcher.InvokeAsync(ApplyItems);
+            }
+            else
+            {
+                ApplyItems();
+            }
+        }
+        finally
+        {
+            IsLoadingHistoryItems = false;
         }
     }
 
@@ -731,6 +1351,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         AllRows.Refresh();
         IgnoredRows.Refresh();
         ExceptionalRows.Refresh();
+        UpdateCategoryCounts();
     }
 
     private bool HasSelection() => Rows.Any(static row => row.IsSelected);
@@ -756,10 +1377,17 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         ClearPreferenceCommand.NotifyCanExecuteChanged();
         IgnoreCommand.NotifyCanExecuteChanged();
         UnignoreCommand.NotifyCanExecuteChanged();
+        QuickApplyIntegratedCommand.NotifyCanExecuteChanged();
+        QuickApplyDiscreteCommand.NotifyCanExecuteChanged();
+        QuickApplyPowerSavingCommand.NotifyCanExecuteChanged();
+        QuickApplyHighPerformanceCommand.NotifyCanExecuteChanged();
+        QuickClearPreferenceCommand.NotifyCanExecuteChanged();
+        QuickToggleIgnoreCommand.NotifyCanExecuteChanged();
+        ClearSelectionCommand.NotifyCanExecuteChanged();
+        OpenContainingFolderCommand.NotifyCanExecuteChanged();
         ExcludeAdapterCommand.NotifyCanExecuteChanged();
         RestoreAdapterCommand.NotifyCanExecuteChanged();
         ResetAdapterInclusionCommand.NotifyCanExecuteChanged();
         ApplySinglePreferenceCommand.NotifyCanExecuteChanged();
     }
-
 }
