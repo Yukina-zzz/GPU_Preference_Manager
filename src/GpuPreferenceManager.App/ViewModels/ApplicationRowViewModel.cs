@@ -1,9 +1,11 @@
+using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using GpuPreferenceManager.App.Services;
 using GpuPreferenceManager.Core.Adapters;
 using GpuPreferenceManager.Core.Applications;
+using GpuPreferenceManager.Core.Metrics;
 using GpuPreferenceManager.Core.Registry;
 
 namespace GpuPreferenceManager.App.ViewModels;
@@ -122,6 +124,77 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _isForegroundApplication;
+
+    [ObservableProperty]
+    private VramTrendStatus _trendStatus = VramTrendStatus.WarmingUp;
+
+    [ObservableProperty]
+    private string _trendStatusLabel = "观察中";
+
+    [ObservableProperty]
+    private string _trendSummary = "正在积累显存样本，满 60 秒后开始趋势判断。";
+
+    [ObservableProperty]
+    private string _trendDeltaDisplay = "—";
+
+    [ObservableProperty]
+    private string _trendRateDisplay = "—";
+
+    [ObservableProperty]
+    private string _trendBaselineDisplay = "—";
+
+    [ObservableProperty]
+    private string _trendCurrentDisplay = "—";
+
+    [ObservableProperty]
+    private string _trendMinDisplay = "—";
+
+    [ObservableProperty]
+    private string _trendMaxDisplay = "—";
+
+    [ObservableProperty]
+    private string _trendFloorShiftDisplay = "—";
+
+    [ObservableProperty]
+    private string _trendDurationDisplay = "0 秒";
+
+    [ObservableProperty]
+    private string _trendRSquaredDisplay = "—";
+
+    [ObservableProperty]
+    private string _trendSharedSummary = "共享 0.0 MiB";
+
+    [ObservableProperty]
+    private string _trendMetricTag = "专用显存";
+
+    [ObservableProperty]
+    private long _trendBaselineDedicatedBytes;
+
+    [ObservableProperty]
+    private long _trendDeltaBytes;
+
+    [ObservableProperty]
+    private double _trendRiskScore;
+
+    [ObservableProperty]
+    private bool _isSuspectedLeak;
+
+    [ObservableProperty]
+    private bool _isTrendRising;
+
+    [ObservableProperty]
+    private bool _isTrendRecovered;
+
+    [ObservableProperty]
+    private bool _hasTrendAlert;
+
+    [ObservableProperty]
+    private bool _isTrendSharedDriven;
+
+    [ObservableProperty]
+    private IReadOnlyList<VramSamplePoint> _trendSamples = [];
+
+    public VramTrendAnalysis? LatestTrend { get; private set; }
 
     public required string ExecutablePath { get; init; }
 
@@ -249,6 +322,7 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
             ?? PreferenceTargets.FirstOrDefault(target =>
                 string.Equals(target.ExecutablePath, source.ExecutablePath, StringComparison.OrdinalIgnoreCase))
             ?? (PreferenceTargets.Count > 0 ? PreferenceTargets[0] : null);
+        RefreshSelectedPreferenceDisplay();
 
         string[] preferenceDescriptions = PreferenceTargets
             .Select(target => FormatPreference(target.Rule, adapters))
@@ -373,11 +447,16 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
 
     partial void OnSelectedPreferenceTargetChanged(PreferenceTargetViewModel? value)
     {
-        GpuPreferenceRule rule = value?.Rule ?? RegistryRuleParser.Parse(null);
-        Preference = FormatPreference(rule, _currentAdapters);
-        RawRule = string.IsNullOrEmpty(rule.RawValue) ? "（无注册表规则）" : rule.RawValue;
+        RefreshSelectedPreferenceDisplay();
         OnPropertyChanged(nameof(EffectivePreferencePath));
         OnPropertyChanged(nameof(HasReadablePath));
+    }
+
+    private void RefreshSelectedPreferenceDisplay()
+    {
+        GpuPreferenceRule rule = SelectedPreferenceTarget?.Rule ?? RegistryRuleParser.Parse(null);
+        Preference = FormatPreference(rule, _currentAdapters);
+        RawRule = string.IsNullOrEmpty(rule.RawValue) ? "（无注册表规则）" : rule.RawValue;
     }
 
     partial void OnIsForegroundApplicationChanged(bool value) => OnPropertyChanged(nameof(ProcessSection));
@@ -390,6 +469,62 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
             || process.ProcessName.Contains(searchText, StringComparison.OrdinalIgnoreCase)
             || process.ExecutablePath.Contains(searchText, StringComparison.OrdinalIgnoreCase)
             || process.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture).Contains(searchText, StringComparison.OrdinalIgnoreCase));
+
+    public void ApplyTrend(VramTrendAnalysis analysis)
+    {
+        ArgumentNullException.ThrowIfNull(analysis);
+        LatestTrend = analysis;
+        TrendStatus = analysis.Status;
+        TrendStatusLabel = analysis.StatusLabel;
+        TrendSummary = analysis.Summary;
+        TrendBaselineDedicatedBytes = analysis.BaselineDedicatedBytes;
+        TrendSamples = analysis.Samples;
+        IsSuspectedLeak = analysis.Status == VramTrendStatus.SuspectedLeak;
+        IsTrendRising = analysis.Status == VramTrendStatus.Rising;
+        IsTrendRecovered = analysis.Status == VramTrendStatus.Recovered;
+        HasTrendAlert = IsSuspectedLeak || IsTrendRising;
+        IsTrendSharedDriven = analysis.IsSharedDriven;
+        TrendMetricTag = analysis.IsSharedDriven ? "共享显存驱动" : "专用显存";
+        TrendRiskScore = analysis.RiskScore;
+
+        long displayDelta = analysis.IsSharedDriven ? analysis.DeltaSharedBytes : analysis.DeltaDedicatedBytes;
+        double displaySlope = analysis.IsSharedDriven ? analysis.SharedSlopeMiBPerMinute : analysis.DedicatedSlopeMiBPerMinute;
+        double displayRSquared = analysis.IsSharedDriven ? analysis.SharedRSquared : analysis.DedicatedRSquared;
+        TrendDeltaBytes = displayDelta;
+
+        TrendDeltaDisplay = analysis.SampleCount >= 2
+            ? VramTrendTracker.FormatSignedBytes(displayDelta)
+            : "—";
+        TrendRateDisplay = analysis.ObservedDuration >= TimeSpan.FromSeconds(15) && analysis.SampleCount >= 3
+            ? string.Create(CultureInfo.InvariantCulture, $"{(displaySlope >= 0 ? "+" : string.Empty)}{displaySlope:F1} MiB/分")
+            : "—";
+        TrendBaselineDisplay = analysis.SampleCount > 0
+            ? VramTrendTracker.FormatBytes(analysis.BaselineDedicatedBytes)
+            : "—";
+        TrendCurrentDisplay = analysis.SampleCount > 0
+            ? VramTrendTracker.FormatBytes(analysis.CurrentDedicatedBytes)
+            : "—";
+        TrendMinDisplay = analysis.SampleCount > 0
+            ? VramTrendTracker.FormatBytes(analysis.MinDedicatedBytes)
+            : "—";
+        TrendMaxDisplay = analysis.SampleCount > 0
+            ? VramTrendTracker.FormatBytes(analysis.MaxDedicatedBytes)
+            : "—";
+        TrendFloorShiftDisplay = analysis.SampleCount >= 4
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"{VramTrendTracker.FormatBytes(analysis.FirstHalfMinDedicatedBytes)} → {VramTrendTracker.FormatBytes(analysis.SecondHalfMinDedicatedBytes)}")
+            : "—";
+        TrendDurationDisplay = VramTrendTracker.FormatDuration(analysis.ObservedDuration);
+        TrendRSquaredDisplay = analysis.SampleCount >= 4
+            ? string.Create(CultureInfo.InvariantCulture, $"{displayRSquared:F2}")
+            : "—";
+        TrendSharedSummary = analysis.SampleCount > 0
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"共享 {VramTrendTracker.FormatBytes(analysis.CurrentSharedBytes)}（{VramTrendTracker.FormatSignedBytes(analysis.DeltaSharedBytes)}）")
+            : "共享 —";
+    }
 
     private static PreferenceBadgeTone ResolvePreferenceTone(
         IReadOnlyList<PreferenceTargetViewModel> targets,
@@ -422,18 +557,26 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
     {
         GpuPreferenceKind.GenericHighPerformance => PreferenceBadgeTone.Discrete,
         GpuPreferenceKind.GenericPowerSaving => PreferenceBadgeTone.Integrated,
-        GpuPreferenceKind.SpecificAdapter => adapters
-            .Where(adapter => SpecificAdapterKey.Matches(adapter.SpecificAdapterKey, rule.SpecificAdapterKey))
-            .Select(static adapter => adapter.Role switch
-            {
-                GpuAdapterRole.DiscreteOrHighPerformance => PreferenceBadgeTone.Discrete,
-                GpuAdapterRole.IntegratedOrPowerSaving => PreferenceBadgeTone.Integrated,
-                _ => PreferenceBadgeTone.Specific,
-            })
-            .FirstOrDefault(PreferenceBadgeTone.Specific),
+        GpuPreferenceKind.SpecificAdapter => ResolveSpecificAdapterTone(rule.SpecificAdapterKey, adapters),
         GpuPreferenceKind.NoRule or GpuPreferenceKind.WindowsDecides => PreferenceBadgeTone.Default,
         _ => PreferenceBadgeTone.Warning,
     };
+
+    private static PreferenceBadgeTone ResolveSpecificAdapterTone(string? specificAdapterKey, IReadOnlyList<GpuAdapterInfo> adapters)
+    {
+        GpuAdapterInfo? matched = GpuAdapterMappingService.ResolveBySpecificAdapterKey(adapters, specificAdapterKey, out bool isAmbiguous);
+        if (isAmbiguous)
+        {
+            return PreferenceBadgeTone.Warning;
+        }
+
+        return matched?.Role switch
+        {
+            GpuAdapterRole.DiscreteOrHighPerformance => PreferenceBadgeTone.Discrete,
+            GpuAdapterRole.IntegratedOrPowerSaving => PreferenceBadgeTone.Integrated,
+            _ => PreferenceBadgeTone.Specific,
+        };
+    }
 
     private static List<ProcessRowViewModel> BuildProcessRows(
         ExecutableGpuUsage source,
@@ -528,33 +671,48 @@ public sealed partial class ApplicationRowViewModel : ObservableObject
         GpuPreferenceKind.NoRule or GpuPreferenceKind.WindowsDecides => "Windows 决定",
         GpuPreferenceKind.GenericPowerSaving => "通用节能",
         GpuPreferenceKind.GenericHighPerformance => "通用高性能",
-        GpuPreferenceKind.SpecificAdapter => adapters
-            .Where(adapter => SpecificAdapterKey.Matches(adapter.SpecificAdapterKey, rule.SpecificAdapterKey))
-            .Select(static adapter => $"指定：{adapter.Name}")
-            .FirstOrDefault() ?? $"指定适配器：{rule.SpecificAdapterKey}",
+        GpuPreferenceKind.SpecificAdapter => FormatSpecificAdapterPreference(rule.SpecificAdapterKey, adapters),
         _ => "未知或部分可识别规则",
     };
+
+    private static string FormatSpecificAdapterPreference(string? specificAdapterKey, IReadOnlyList<GpuAdapterInfo> adapters)
+    {
+        GpuAdapterInfo? matched = GpuAdapterMappingService.ResolveBySpecificAdapterKey(adapters, specificAdapterKey, out bool isAmbiguous);
+        if (matched is not null)
+        {
+            return $"指定：{matched.Name}";
+        }
+
+        return isAmbiguous
+            ? $"指定适配器（键重复）：{specificAdapterKey}"
+            : $"指定适配器：{specificAdapterKey}";
+    }
 
     private static string FormatShortPreference(GpuPreferenceRule rule, IReadOnlyList<GpuAdapterInfo> adapters) => rule.Kind switch
     {
         GpuPreferenceKind.NoRule or GpuPreferenceKind.WindowsDecides => "Windows 决定",
         GpuPreferenceKind.GenericPowerSaving => "通用节能",
         GpuPreferenceKind.GenericHighPerformance => "通用高性能",
-        GpuPreferenceKind.SpecificAdapter => adapters
-            .Where(adapter => SpecificAdapterKey.Matches(adapter.SpecificAdapterKey, rule.SpecificAdapterKey))
-            .Select(static adapter =>
-            {
-                string compact = CompactAdapterName(adapter.Name);
-                return adapter.Role switch
-                {
-                    GpuAdapterRole.DiscreteOrHighPerformance => $"独显 · {compact}",
-                    GpuAdapterRole.IntegratedOrPowerSaving => $"核显 · {compact}",
-                    _ => $"指定 · {compact}",
-                };
-            })
-            .FirstOrDefault() ?? "指定适配器",
+        GpuPreferenceKind.SpecificAdapter => FormatShortSpecificAdapterPreference(rule.SpecificAdapterKey, adapters),
         _ => "需留意规则",
     };
+
+    private static string FormatShortSpecificAdapterPreference(string? specificAdapterKey, IReadOnlyList<GpuAdapterInfo> adapters)
+    {
+        GpuAdapterInfo? matched = GpuAdapterMappingService.ResolveBySpecificAdapterKey(adapters, specificAdapterKey, out bool isAmbiguous);
+        if (matched is null)
+        {
+            return isAmbiguous ? "指定 · 键重复" : "指定适配器";
+        }
+
+        string compact = CompactAdapterName(matched.Name);
+        return matched.Role switch
+        {
+            GpuAdapterRole.DiscreteOrHighPerformance => $"独显 · {compact}",
+            GpuAdapterRole.IntegratedOrPowerSaving => $"核显 · {compact}",
+            _ => $"指定 · {compact}",
+        };
+    }
 
     private static string CompactAdapterName(string name)
     {

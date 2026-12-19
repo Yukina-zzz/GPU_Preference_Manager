@@ -1030,6 +1030,51 @@
     <Setter Property="Background" Value="{DynamicResource AppCountBadgeBgBrush}" />
   </Style>
 
+  <!-- 显存趋势状态徽章样式 -->
+  <Style x:Key="TrendPillBorderStyle" TargetType="Border">
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Padding" Value="7,2" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="Background" Value="{DynamicResource AppNeutralBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AppNeutralBorderBrush}" />
+    <Style.Triggers>
+      <DataTrigger Binding="{Binding TrendStatus}" Value="SuspectedLeak">
+        <Setter Property="Background" Value="{DynamicResource AppWarningBgBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource AppWarningBorderBrush}" />
+      </DataTrigger>
+      <DataTrigger Binding="{Binding TrendStatus}" Value="Rising">
+        <Setter Property="Background" Value="{DynamicResource AppDiscreteBgBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource AppDiscreteBorderBrush}" />
+      </DataTrigger>
+      <DataTrigger Binding="{Binding TrendStatus}" Value="Recovered">
+        <Setter Property="Background" Value="{DynamicResource AppIntegratedBgBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource AppIntegratedBorderBrush}" />
+      </DataTrigger>
+    </Style.Triggers>
+  </Style>
+
+  <Style x:Key="TrendPillTextStyle" TargetType="TextBlock">
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource AppNeutralFgBrush}" />
+    <Style.Triggers>
+      <DataTrigger Binding="{Binding TrendStatus}" Value="SuspectedLeak">
+        <Setter Property="Foreground" Value="{DynamicResource AppWarningFgBrush}" />
+      </DataTrigger>
+      <DataTrigger Binding="{Binding TrendStatus}" Value="Rising">
+        <Setter Property="Foreground" Value="{DynamicResource AppDiscreteFgBrush}" />
+      </DataTrigger>
+      <DataTrigger Binding="{Binding TrendStatus}" Value="Recovered">
+        <Setter Property="Foreground" Value="{DynamicResource AppIntegratedFgBrush}" />
+      </DataTrigger>
+      <DataTrigger Binding="{Binding TrendStatus}" Value="WarmingUp">
+        <Setter Property="Foreground" Value="{DynamicResource AppTextMutedBrush}" />
+      </DataTrigger>
+    </Style.Triggers>
+  </Style>
+
   <!-- ContextMenu 样式兜底，确保深浅主题高对比 -->
   <Style TargetType="ContextMenu" BasedOn="{StaticResource {x:Type ContextMenu}}">
     <Setter Property="Background" Value="{DynamicResource AppSurfaceElevatedBrush}" />

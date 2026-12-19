@@ -260,11 +260,17 @@ internal static class GpuProbeProgram
         string? highPerformanceKey = snapshot.GlobalSettings?.HighPerformanceAdapterKey;
         if (highPerformanceKey is not null)
         {
-            List<GpuAdapterInfo> matches = adapters
-                .Where(adapter => SpecificAdapterKey.Matches(adapter.SpecificAdapterKey, highPerformanceKey))
+            List<GpuAdapterInfo> activeMatches = adapters
+                .Where(adapter => adapter.Role != GpuAdapterRole.Excluded
+                    && SpecificAdapterKey.Matches(adapter.SpecificAdapterKey, highPerformanceKey))
                 .ToList();
-            string target = matches.Count == 1 ? matches[0].Name : $"未唯一匹配（{matches.Count} 个）";
-            Console.WriteLine($"DirectXUserGlobalSettings.HighPerfAdapter {highPerformanceKey} -> {target}");
+            int excludedMatchCount = adapters.Count(adapter => adapter.Role == GpuAdapterRole.Excluded
+                && SpecificAdapterKey.Matches(adapter.SpecificAdapterKey, highPerformanceKey));
+            string target = activeMatches.Count == 1
+                ? activeMatches[0].Name
+                : $"未唯一匹配（{activeMatches.Count} 个可用）";
+            string excludedNote = excludedMatchCount > 0 ? $"（已忽略 {excludedMatchCount} 个已排除适配器）" : string.Empty;
+            Console.WriteLine($"DirectXUserGlobalSettings.HighPerfAdapter {highPerformanceKey} -> {target}{excludedNote}");
         }
 
         return 0;

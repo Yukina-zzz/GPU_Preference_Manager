@@ -155,6 +155,46 @@
               </Grid>
             </RadioButton>
 
+            <!-- 8: 显存趋势 -->
+            <RadioButton GroupName="MainNav" Style="{StaticResource NavRadioButtonStyle}"
+                         AutomationProperties.Name="显存趋势"
+                         IsChecked="{Binding SelectedNavIndex, Converter={StaticResource IntEquals}, ConverterParameter=8}">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="24" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <ui:SymbolIcon Symbol="DataTrending20" FontSize="16" HorizontalAlignment="Left" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1" Text="显存趋势" FontSize="13.5" VerticalAlignment="Center" />
+                <Border Grid.Column="2" CornerRadius="9" Padding="7,1.5" VerticalAlignment="Center"
+                        Visibility="{Binding LeakAlertCount, Converter={StaticResource PositiveToVis}}">
+                  <Border.Style>
+                    <Style TargetType="Border">
+                      <Setter Property="Background" Value="{DynamicResource AppDiscreteBgBrush}" />
+                      <Style.Triggers>
+                        <DataTrigger Binding="{Binding HasSuspectedLeak}" Value="True">
+                          <Setter Property="Background" Value="{DynamicResource AppWarningBgBrush}" />
+                        </DataTrigger>
+                      </Style.Triggers>
+                    </Style>
+                  </Border.Style>
+                  <TextBlock Text="{Binding LeakAlertCount}" FontSize="11" FontWeight="SemiBold">
+                    <TextBlock.Style>
+                      <Style TargetType="TextBlock">
+                        <Setter Property="Foreground" Value="{DynamicResource AppDiscreteFgBrush}" />
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding HasSuspectedLeak}" Value="True">
+                            <Setter Property="Foreground" Value="{DynamicResource AppWarningFgBrush}" />
+                          </DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </TextBlock.Style>
+                  </TextBlock>
+                </Border>
+              </Grid>
+            </RadioButton>
+
             <Border Height="1" Background="{DynamicResource AppBorderSubtleBrush}" Margin="16,12,16,4" />
             <TextBlock Text="系统与记录" Style="{StaticResource SidebarGroupLabelStyle}" />
 
@@ -340,6 +380,7 @@
         <views:HistoryView Visibility="{Binding IsHistoryPage, Converter={StaticResource BoolToVis}}" />
         <views:AdaptersView Visibility="{Binding IsAdaptersPage, Converter={StaticResource BoolToVis}}" />
         <views:SettingsView Visibility="{Binding IsSettingsPage, Converter={StaticResource BoolToVis}}" />
+        <views:LeakMonitorView Visibility="{Binding IsLeakMonitorPage, Converter={StaticResource BoolToVis}}" />
       </Grid>
     </Grid>
   </Grid>

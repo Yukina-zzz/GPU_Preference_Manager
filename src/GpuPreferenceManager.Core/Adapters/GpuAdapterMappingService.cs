@@ -15,6 +15,52 @@ public static class GpuAdapterMappingService
         RegistrySnapshot registrySnapshot) => Map(descriptors, registrySnapshot, []);
 
     /// <summary>
+    /// 按 SpecificAdapter 键匹配非排除的可用适配器；存在多个非排除适配器键重复或无匹配时返回 null，避免误命中虚拟显示器。
+    /// </summary>
+    public static GpuAdapterInfo? ResolveBySpecificAdapterKey(
+        IReadOnlyList<GpuAdapterInfo> adapters,
+        string? specificAdapterKey,
+        out bool isAmbiguous)
+    {
+        ArgumentNullException.ThrowIfNull(adapters);
+        isAmbiguous = false;
+        if (string.IsNullOrWhiteSpace(specificAdapterKey))
+        {
+            return null;
+        }
+
+        List<GpuAdapterInfo> activeMatches = adapters
+            .Where(adapter => adapter.Role != GpuAdapterRole.Excluded
+                && SpecificAdapterKey.Matches(adapter.SpecificAdapterKey, specificAdapterKey))
+            .ToList();
+
+        if (activeMatches.Count == 1)
+        {
+            return activeMatches[0];
+        }
+
+        List<GpuAdapterInfo> assignableMatches = activeMatches
+            .Where(static adapter => adapter.IsAssignable)
+            .ToList();
+
+        if (assignableMatches.Count == 1)
+        {
+            return assignableMatches[0];
+        }
+
+        isAmbiguous = activeMatches.Count > 1;
+        return null;
+    }
+
+    /// <summary>
+    /// 按 SpecificAdapter 键匹配非排除的可用适配器；存在歧义或仅匹配到已排除适配器时返回 null。
+    /// </summary>
+    public static GpuAdapterInfo? ResolveBySpecificAdapterKey(
+        IReadOnlyList<GpuAdapterInfo> adapters,
+        string? specificAdapterKey) =>
+        ResolveBySpecificAdapterKey(adapters, specificAdapterKey, out _);
+
+    /// <summary>
     /// 映射适配器，并在自动判断之上应用本地用户覆盖。
     /// </summary>
     public static IReadOnlyList<GpuAdapterInfo> Map(

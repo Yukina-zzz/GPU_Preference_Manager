@@ -147,16 +147,16 @@ public partial class ApplicationWorkspaceView : UserControl
 
     private void OnApplicationGridSizeChanged(object sender, SizeChangedEventArgs eventArgs)
     {
-        if (!eventArgs.WidthChanged || sender is not DataGrid { Columns.Count: 5 } grid || grid.ActualWidth < 1)
+        if (!eventArgs.WidthChanged || sender is not DataGrid { Columns.Count: 6 } grid || grid.ActualWidth < 1)
         {
             return;
         }
 
         const double selectionWidth = 44;
-        double usableWidth = Math.Max(480, grid.ActualWidth - SystemParameters.VerticalScrollBarWidth - selectionWidth - 6);
-        double[] minimumWidths = [175, 175, 128, 152];
+        double usableWidth = Math.Max(560, grid.ActualWidth - SystemParameters.VerticalScrollBarWidth - selectionWidth - 6);
+        double[] minimumWidths = [160, 150, 114, 108, 138];
         double minimumTotal = minimumWidths.Sum();
-        double[] weights = [0.34, 0.34, 0.14, 0.18];
+        double[] weights = [0.30, 0.28, 0.13, 0.13, 0.16];
 
         grid.Columns[0].Width = new DataGridLength(selectionWidth, DataGridLengthUnitType.Pixel);
         if (usableWidth <= minimumTotal)

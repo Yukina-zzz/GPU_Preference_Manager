@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Windows;
 using System.Windows.Data;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -11,8 +13,10 @@ using GpuPreferenceManager.App.Theming;
 using GpuPreferenceManager.Core.Adapters;
 using GpuPreferenceManager.Core.Applications;
 using GpuPreferenceManager.Core.History;
+using GpuPreferenceManager.Core.Metrics;
 using GpuPreferenceManager.Windows.Diagnostics;
 using GpuPreferenceManager.Windows.Storage;
+using Microsoft.Win32;
 
 namespace GpuPreferenceManager.App.ViewModels;
 
@@ -30,11 +34,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly Func<bool>? _isDarkThemeProvider;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Dictionary<string, ApplicationRowViewModel> _rowMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, AdapterTrendCardViewModel> _adapterTrendCardMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly VramTrendTracker _appTrendTracker = new();
+    private readonly VramTrendTracker _adapterTrendTracker = new();
     private CancellationTokenSource? _monitorLoopCts;
     private Task? _monitorTask;
     private AppSettings _settings;
     private IReadOnlyList<ExecutableGpuUsage> _lastSnapshot = [];
     private IReadOnlyList<ExecutableGpuUsage>? _deferredContextMenuSnapshot;
+    private DateTimeOffset _lastSampleTimeUtc = DateTimeOffset.UtcNow;
     private bool _isRowContextMenuOpen;
     private bool _isUpdatingSettingsControl;
 
@@ -122,6 +130,36 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     [ObservableProperty]
     private int _samplingIntervalSeconds = 1;
 
+    [ObservableProperty]
+    private int _selectedTrendWindowIndex = 1;
+
+    [ObservableProperty]
+    private int _trendStatusFilterIndex;
+
+    [ObservableProperty]
+    private ApplicationRowViewModel? _selectedLeakItem;
+
+    [ObservableProperty]
+    private int _leakSuspectedCount;
+
+    [ObservableProperty]
+    private int _leakRisingCount;
+
+    [ObservableProperty]
+    private int _leakAlertCount;
+
+    [ObservableProperty]
+    private bool _hasLeakAlert;
+
+    [ObservableProperty]
+    private bool _hasSuspectedLeak;
+
+    [ObservableProperty]
+    private string _leakAlertBadgeText = string.Empty;
+
+    [ObservableProperty]
+    private string _leakOverviewSummary = "正在收集显存样本，积累 60 秒数据后开始判断趋势。";
+
     public MainViewModel(
         IApplicationInventoryService inventory,
         IGpuPreferenceChangeService changes,
@@ -162,6 +200,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         AllRows = CreateView(null);
         IgnoredRows = CreateView(ApplicationCategory.Ignored);
         ExceptionalRows = CreateView(ApplicationCategory.Exceptional);
+        LeakRows = CreateLeakView();
 
         ApplyIntegratedCommand = new AsyncRelayCommand(
             () => ApplySpecificAsync(GpuAdapterRole.IntegratedOrPowerSaving),
@@ -234,6 +273,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             ApplySinglePreferenceAsync,
             CanApplySinglePreference);
         SetSingleIgnoredCommand = new AsyncRelayCommand<SingleIgnoreRequest>(SetSingleIgnoredAsync);
+        OpenLeakMonitorCommand = new RelayCommand(() => SelectedNavIndex = 8);
+        SetTrendWindowCommand = new RelayCommand<int>(index =>
+        {
+            if (index is >= 0 and <= 3)
+            {
+                SelectedTrendWindowIndex = index;
+            }
+        });
+        ResetAllTrendBaselinesCommand = new RelayCommand(ResetAllTrendBaselines);
+        ResetAppTrendBaselineCommand = new RelayCommand<ApplicationRowViewModel>(ResetAppTrendBaseline);
+        ExportTrendCsvCommand = new AsyncRelayCommand(ExportTrendCsvAsync);
+        LocateInAllAppsCommand = new RelayCommand<ApplicationRowViewModel>(LocateInAllApps);
     }
 
     public ObservableCollection<ApplicationRowViewModel> Rows { get; } = [];
@@ -243,6 +294,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public ObservableCollection<AdapterCardViewModel> AdapterCards { get; } = [];
 
     public ObservableCollection<AdapterCardViewModel> ExcludedAdapterCards { get; } = [];
+
+    public ObservableCollection<AdapterTrendCardViewModel> AdapterTrendCards { get; } = [];
 
     public ObservableCollection<HistoryEntry> History { get; } = [];
 
@@ -257,6 +310,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public ICollectionView IgnoredRows { get; }
 
     public ICollectionView ExceptionalRows { get; }
+
+    public ICollectionView LeakRows { get; }
 
     public ICollectionView CurrentApplicationView => SelectedNavIndex switch
     {
@@ -275,6 +330,40 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     public bool IsSettingsPage => SelectedNavIndex == 7;
 
+    public bool IsLeakMonitorPage => SelectedNavIndex == 8;
+
+    public VramTrendWindow SelectedTrendWindow => SelectedTrendWindowIndex switch
+    {
+        0 => VramTrendWindow.FiveMinutes,
+        2 => VramTrendWindow.ThirtyMinutes,
+        3 => VramTrendWindow.All,
+        _ => VramTrendWindow.FifteenMinutes,
+    };
+
+    public bool IsTrendWindow5m
+    {
+        get => SelectedTrendWindowIndex == 0;
+        set { if (value) SelectedTrendWindowIndex = 0; }
+    }
+
+    public bool IsTrendWindow15m
+    {
+        get => SelectedTrendWindowIndex == 1;
+        set { if (value) SelectedTrendWindowIndex = 1; }
+    }
+
+    public bool IsTrendWindow30m
+    {
+        get => SelectedTrendWindowIndex == 2;
+        set { if (value) SelectedTrendWindowIndex = 2; }
+    }
+
+    public bool IsTrendWindowAll
+    {
+        get => SelectedTrendWindowIndex == 3;
+        set { if (value) SelectedTrendWindowIndex = 3; }
+    }
+
     public string CurrentPageTitle => SelectedNavIndex switch
     {
         0 => "待处理应用",
@@ -285,6 +374,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         5 => "历史与回滚",
         6 => "显卡与系统",
         7 => "偏好与设置",
+        8 => "显存趋势与泄露检测",
         _ => "GPU 偏好管理器",
     };
 
@@ -298,6 +388,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         5 => "每次偏好修改都会生成可审计事务并备份注册表，支持一键撤销或回滚至任意节点。",
         6 => "可在本工具内校准高性能 / 节能 GPU 角色或排除虚拟适配器，不改写 Windows 全局设置。",
         7 => "配置界面主题、实时采样周期及本地数据与诊断包导出。",
+        8 => "持续追踪整卡与各程序的显存基线、谷值抬升及增长斜率，区分正常波动回落与疑似泄露。",
         _ => string.Empty,
     };
 
@@ -423,6 +514,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     public IAsyncRelayCommand<SingleIgnoreRequest> SetSingleIgnoredCommand { get; }
 
+    public IRelayCommand OpenLeakMonitorCommand { get; }
+
+    public IRelayCommand<int> SetTrendWindowCommand { get; }
+
+    public IRelayCommand ResetAllTrendBaselinesCommand { get; }
+
+    public IRelayCommand<ApplicationRowViewModel> ResetAppTrendBaselineCommand { get; }
+
+    public IAsyncRelayCommand ExportTrendCsvCommand { get; }
+
+    public IRelayCommand<ApplicationRowViewModel> LocateInAllAppsCommand { get; }
+
     public AppSettings Settings => _settings;
 
     public void Start()
@@ -508,9 +611,23 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(IsHistoryPage));
         OnPropertyChanged(nameof(IsAdaptersPage));
         OnPropertyChanged(nameof(IsSettingsPage));
+        OnPropertyChanged(nameof(IsLeakMonitorPage));
         OnPropertyChanged(nameof(CurrentPageTitle));
         OnPropertyChanged(nameof(CurrentPageSubtitle));
     }
+
+    partial void OnSelectedTrendWindowIndexChanged(int value)
+    {
+        OnPropertyChanged(nameof(SelectedTrendWindow));
+        OnPropertyChanged(nameof(IsTrendWindow5m));
+        OnPropertyChanged(nameof(IsTrendWindow15m));
+        OnPropertyChanged(nameof(IsTrendWindow30m));
+        OnPropertyChanged(nameof(IsTrendWindowAll));
+        RefreshTrendAnalyses();
+        LeakRows.Refresh();
+    }
+
+    partial void OnTrendStatusFilterIndexChanged(int value) => LeakRows.Refresh();
 
     partial void OnSelectedThemeModeChanged(string value)
     {
@@ -584,6 +701,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             newValue.IsDetailSelected = true;
             newValue.EnsureIconLoaded(_iconService);
+            SelectedLeakItem ??= newValue;
         }
 
         NotifyCommandStates();
@@ -708,6 +826,42 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         return view;
     }
 
+    private ListCollectionView CreateLeakView()
+    {
+        ListCollectionView view = new(Rows);
+        view.Filter = item => item is ApplicationRowViewModel row
+            && MatchesTrendFilter(row)
+            && (string.IsNullOrWhiteSpace(SearchText) || row.MatchesSearch(SearchText));
+        view.SortDescriptions.Add(new SortDescription(nameof(ApplicationRowViewModel.TrendRiskScore), ListSortDirection.Descending));
+        view.SortDescriptions.Add(new SortDescription(nameof(ApplicationRowViewModel.TotalDedicatedBytes), ListSortDirection.Descending));
+        if (view.CanChangeLiveFiltering)
+        {
+            view.LiveFilteringProperties.Add(nameof(ApplicationRowViewModel.TrendStatus));
+            view.LiveFilteringProperties.Add(nameof(ApplicationRowViewModel.HasTrendAlert));
+            view.LiveFilteringProperties.Add(nameof(ApplicationRowViewModel.IsTrendRecovered));
+            view.LiveFilteringProperties.Add(nameof(ApplicationRowViewModel.TotalDedicatedBytes));
+            view.IsLiveFiltering = true;
+        }
+
+        if (view.CanChangeLiveSorting)
+        {
+            view.LiveSortingProperties.Add(nameof(ApplicationRowViewModel.TrendRiskScore));
+            view.LiveSortingProperties.Add(nameof(ApplicationRowViewModel.TotalDedicatedBytes));
+            view.LiveSortingProperties.Add(nameof(ApplicationRowViewModel.DisplayName));
+            view.IsLiveSorting = true;
+        }
+
+        return view;
+    }
+
+    private bool MatchesTrendFilter(ApplicationRowViewModel row) => TrendStatusFilterIndex switch
+    {
+        1 => row.HasTrendAlert,
+        2 => row.HasTrendAlert || row.IsTrendRecovered,
+        3 => true,
+        _ => row.TotalDedicatedBytes >= 100 * 1024 || row.HasTrendAlert || row.IsTrendRecovered,
+    };
+
     private async Task MonitorAsync(CancellationToken cancellationToken)
     {
         try
@@ -746,6 +900,17 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private void ApplySnapshot(IReadOnlyList<ExecutableGpuUsage> snapshot)
     {
         _lastSnapshot = snapshot;
+        RefreshAdapterCollections();
+        HashSet<GpuAdapterId> excludedAdapterIds = _inventory.Adapters
+            .Where(static adapter => adapter.Role == GpuAdapterRole.Excluded)
+            .Select(static adapter => adapter.Id)
+            .ToHashSet();
+        DateTimeOffset sampleTimeUtc = snapshot.Count > 0
+            ? snapshot.Max(static item => item.LastSeenUtc)
+            : DateTimeOffset.UtcNow;
+        _lastSampleTimeUtc = sampleTimeUtc;
+
+        Dictionary<GpuAdapterId, (long Dedicated, long Shared)> adapterTotals = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
         foreach (ExecutableGpuUsage item in snapshot)
         {
@@ -777,6 +942,36 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
             row.Update(item, _inventory.Adapters);
             row.EnsureIconLoaded(_iconService);
+
+            long appDedicated = 0;
+            long appShared = 0;
+            foreach ((GpuAdapterId adapterId, AggregatedAdapterUsage usage) in item.AdapterUsages)
+            {
+                if (excludedAdapterIds.Contains(adapterId))
+                {
+                    continue;
+                }
+
+                appDedicated += usage.DedicatedBytes;
+                appShared += usage.SharedBytes;
+                (long curDed, long curShared) = adapterTotals.GetValueOrDefault(adapterId);
+                adapterTotals[adapterId] = (curDed + usage.DedicatedBytes, curShared + usage.SharedBytes);
+            }
+
+            _appTrendTracker.Record(item.ExecutablePath, item.LastSeenUtc, appDedicated, appShared);
+        }
+
+        foreach (AdapterTrendCardViewModel card in AdapterTrendCards)
+        {
+            GpuAdapterInfo? matchingAdapter = _inventory.Adapters.FirstOrDefault(
+                adapter => $"{adapter.Id.LuidHighPart:X8}:{adapter.Id.LuidLowPart:X8}" == card.AdapterKey);
+            if (matchingAdapter is null)
+            {
+                continue;
+            }
+
+            (long totalDed, long totalShared) = adapterTotals.GetValueOrDefault(matchingAdapter.Id);
+            _adapterTrendTracker.Record(card.AdapterKey, sampleTimeUtc, totalDed, totalShared);
         }
 
         foreach (ApplicationRowViewModel row in Rows.ToList())
@@ -788,12 +983,24 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                     SelectedItem = null;
                 }
 
+                if (ReferenceEquals(SelectedLeakItem, row))
+                {
+                    SelectedLeakItem = null;
+                }
+
                 Rows.Remove(row);
                 _rowMap.Remove(row.ExecutablePath);
+                _appTrendTracker.Reset(row.ExecutablePath);
             }
         }
 
-        RefreshAdapterCollections();
+        RefreshTrendAnalyses();
+        if (SelectedLeakItem is null)
+        {
+            SelectedLeakItem = LeakRows.Cast<ApplicationRowViewModel>().FirstOrDefault()
+                ?? Rows.OrderByDescending(static row => row.TrendRiskScore).FirstOrDefault();
+        }
+
         UpdateCategoryCounts();
         UpdateSelectionState();
         Status = $"实时监控中 · {DateTimeOffset.Now:T} · {Rows.Count} 个程序";
@@ -879,6 +1086,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
 
         ActiveAdapterCount = AdapterCards.Count;
+        SyncAdapterTrendCards();
         GpuAdapterInfo? discrete = Adapters.FirstOrDefault(static item => item.Role == GpuAdapterRole.DiscreteOrHighPerformance && item.IsAssignable);
         GpuAdapterInfo? integrated = Adapters.FirstOrDefault(static item => item.Role == GpuAdapterRole.IntegratedOrPowerSaving && item.IsAssignable);
         HasDiscreteGpu = discrete is not null;
@@ -887,12 +1095,221 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         IntegratedGpuSummary = integrated?.Name ?? "未识别唯一可分配核显";
     }
 
+    private void SyncAdapterTrendCards()
+    {
+        HashSet<string> activeKeys = new(StringComparer.OrdinalIgnoreCase);
+        foreach (GpuAdapterInfo adapter in Adapters.Where(static item => item.Role != GpuAdapterRole.Excluded))
+        {
+            string key = $"{adapter.Id.LuidHighPart:X8}:{adapter.Id.LuidLowPart:X8}";
+            activeKeys.Add(key);
+            if (!_adapterTrendCardMap.ContainsKey(key))
+            {
+                AdapterTrendCardViewModel card = new(adapter);
+                _adapterTrendCardMap[key] = card;
+                AdapterTrendCards.Add(card);
+            }
+        }
+
+        foreach (AdapterTrendCardViewModel card in AdapterTrendCards.ToList())
+        {
+            if (!activeKeys.Contains(card.AdapterKey))
+            {
+                AdapterTrendCards.Remove(card);
+                _adapterTrendCardMap.Remove(card.AdapterKey);
+                _adapterTrendTracker.Reset(card.AdapterKey);
+            }
+        }
+    }
+
+    private void RefreshTrendAnalyses()
+    {
+        VramTrendWindow window = SelectedTrendWindow;
+        int suspected = 0;
+        int rising = 0;
+        int recovered = 0;
+        int warming = 0;
+
+        foreach (ApplicationRowViewModel row in Rows)
+        {
+            VramTrendAnalysis analysis = _appTrendTracker.Analyze(row.ExecutablePath, window, _lastSampleTimeUtc);
+            row.ApplyTrend(analysis);
+            switch (analysis.Status)
+            {
+                case VramTrendStatus.SuspectedLeak:
+                    suspected++;
+                    break;
+                case VramTrendStatus.Rising:
+                    rising++;
+                    break;
+                case VramTrendStatus.Recovered:
+                    recovered++;
+                    break;
+                case VramTrendStatus.WarmingUp:
+                    warming++;
+                    break;
+            }
+        }
+
+        foreach (AdapterTrendCardViewModel card in AdapterTrendCards)
+        {
+            VramTrendAnalysis analysis = _adapterTrendTracker.Analyze(card.AdapterKey, window, _lastSampleTimeUtc);
+            card.ApplyTrend(analysis);
+        }
+
+        LeakSuspectedCount = suspected;
+        LeakRisingCount = rising;
+        LeakAlertCount = suspected + rising;
+        HasLeakAlert = LeakAlertCount > 0;
+        HasSuspectedLeak = suspected > 0;
+        LeakAlertBadgeText = suspected > 0
+            ? $"疑似泄露 {suspected}"
+            : rising > 0
+                ? $"持续上涨 {rising}"
+                : string.Empty;
+
+        string windowLabel = VramTrendTracker.GetWindowLabel(window);
+        LeakOverviewSummary = suspected > 0
+            ? $"在“{windowLabel}”窗口内发现 {suspected} 个疑似显存泄露、{rising} 个持续上涨程序，请优先查看下方曲线。"
+            : rising > 0
+                ? $"在“{windowLabel}”窗口内暂无确认泄露，有 {rising} 个程序正在持续上涨（已回落 {recovered} 个）。"
+                : warming == Rows.Count && Rows.Count > 0
+                    ? $"正在积累“{windowLabel}”窗口数据，满 60 秒后开始趋势与泄露判断。"
+                    : $"在“{windowLabel}”窗口内暂未发现明显显存泄露（已回落 {recovered} 个）。";
+    }
+
+    private void ResetAllTrendBaselines()
+    {
+        _appTrendTracker.ResetAll();
+        _adapterTrendTracker.ResetAll();
+        if (_lastSnapshot.Count > 0)
+        {
+            ApplySnapshot(_lastSnapshot);
+        }
+        else
+        {
+            RefreshTrendAnalyses();
+        }
+
+        Status = "已重置全部显存趋势基线，开始重新观察。";
+    }
+
+    private void ResetAppTrendBaseline(ApplicationRowViewModel? row)
+    {
+        ApplicationRowViewModel? target = row ?? SelectedLeakItem ?? SelectedItem;
+        if (target is null)
+        {
+            return;
+        }
+
+        _appTrendTracker.Reset(target.ExecutablePath);
+        _appTrendTracker.Record(
+            target.ExecutablePath,
+            _lastSampleTimeUtc,
+            target.TotalDedicatedBytes,
+            target.SharedBytes);
+        target.ApplyTrend(_appTrendTracker.Analyze(target.ExecutablePath, SelectedTrendWindow, _lastSampleTimeUtc));
+        Status = $"已重置 {target.DisplayName} 的显存趋势基线。";
+    }
+
+    private void LocateInAllApps(ApplicationRowViewModel? row)
+    {
+        ApplicationRowViewModel? target = row ?? SelectedLeakItem;
+        if (target is null)
+        {
+            return;
+        }
+
+        UsageFilterIndex = 3;
+        SelectedNavIndex = 2;
+        SelectedItem = target;
+    }
+
+    private async Task ExportTrendCsvAsync()
+    {
+        SaveFileDialog dialog = new()
+        {
+            Title = "导出显存趋势记录",
+            Filter = "CSV 文件 (*.csv)|*.csv",
+            FileName = string.Create(CultureInfo.InvariantCulture, $"vram-trend-{DateTime.Now:yyyyMMdd-HHmmss}.csv"),
+        };
+        if (dialog.ShowDialog() != true)
+        {
+            return;
+        }
+
+        VramTrendWindow window = SelectedTrendWindow;
+        StringBuilder csv = new();
+        csv.AppendLine("类型,名称,状态,观察时长(秒),采样数,起始专用(MiB),当前专用(MiB),最低专用(MiB),峰值专用(MiB),净增专用(MiB),专用斜率(MiB/分),专用R²,起始共享(MiB),当前共享(MiB),净增共享(MiB),共享斜率(MiB/分),结论,路径");
+        const double MiB = 1024d * 1024d;
+        foreach (AdapterTrendCardViewModel card in AdapterTrendCards)
+        {
+            VramTrendAnalysis analysis = _adapterTrendTracker.Analyze(card.AdapterKey, window, _lastSampleTimeUtc);
+            AppendCsvRow(csv, "显卡总计", card.Name, analysis, card.AdapterKey, MiB);
+        }
+
+        foreach (ApplicationRowViewModel row in Rows.OrderByDescending(static r => r.TrendRiskScore))
+        {
+            VramTrendAnalysis analysis = _appTrendTracker.Analyze(row.ExecutablePath, window, _lastSampleTimeUtc);
+            AppendCsvRow(csv, "应用程序", row.DisplayName, analysis, row.ExecutablePath, MiB);
+        }
+
+        csv.AppendLine();
+        csv.AppendLine("时间(本地),类型,名称,专用(MiB),共享(MiB)");
+        foreach (AdapterTrendCardViewModel card in AdapterTrendCards)
+        {
+            foreach (VramSamplePoint sample in _adapterTrendTracker.GetRawSamples(card.AdapterKey, window, _lastSampleTimeUtc))
+            {
+                csv.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{sample.SampleTimeUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss},显卡总计,{EscapeCsv(card.Name)},{sample.DedicatedBytes / MiB:F2},{sample.SharedBytes / MiB:F2}"));
+            }
+        }
+
+        foreach (ApplicationRowViewModel row in Rows.OrderByDescending(static r => r.TrendRiskScore))
+        {
+            foreach (VramSamplePoint sample in _appTrendTracker.GetRawSamples(row.ExecutablePath, window, _lastSampleTimeUtc))
+            {
+                csv.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{sample.SampleTimeUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss},应用程序,{EscapeCsv(row.DisplayName)},{sample.DedicatedBytes / MiB:F2},{sample.SharedBytes / MiB:F2}"));
+            }
+        }
+
+        try
+        {
+            await File.WriteAllTextAsync(dialog.FileName, csv.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            Status = $"已导出显存趋势 CSV：{dialog.FileName}";
+        }
+        catch (Exception exception)
+        {
+            Status = $"导出显存趋势失败：{exception.Message}";
+        }
+    }
+
+    private static void AppendCsvRow(StringBuilder csv, string kind, string name, VramTrendAnalysis analysis, string path, double mib) =>
+        csv.AppendLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"{kind},{EscapeCsv(name)},{EscapeCsv(analysis.StatusLabel)},{analysis.ObservedDuration.TotalSeconds:F0},{analysis.SampleCount},{analysis.BaselineDedicatedBytes / mib:F2},{analysis.CurrentDedicatedBytes / mib:F2},{analysis.MinDedicatedBytes / mib:F2},{analysis.MaxDedicatedBytes / mib:F2},{analysis.DeltaDedicatedBytes / mib:F2},{analysis.DedicatedSlopeMiBPerMinute:F2},{analysis.DedicatedRSquared:F3},{analysis.BaselineSharedBytes / mib:F2},{analysis.CurrentSharedBytes / mib:F2},{analysis.DeltaSharedBytes / mib:F2},{analysis.SharedSlopeMiBPerMinute:F2},{EscapeCsv(analysis.Summary)},{EscapeCsv(path)}"));
+
+    private static string EscapeCsv(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        return value.ContainsAny([',', '"', '\r', '\n'])
+            ? $"\"{value.Replace("\"", "\"\"", StringComparison.Ordinal)}\""
+            : value;
+    }
+
     private bool MatchesUsageFilter(ApplicationRowViewModel row) => UsageFilterIndex switch
     {
         1 => row.DedicatedBytes >= 100 * 1024,
         2 => row.DedicatedBytes >= 10L * 1024 * 1024,
         3 => true,
         4 => (CustomFilterTargetIndex == 1 ? row.DedicatedBytes : row.TotalDedicatedBytes) >= CustomFilterThresholdBytes,
+        5 => row.HasTrendAlert,
         _ => row.TotalDedicatedBytes >= 100 * 1024,
     };
 
@@ -1351,6 +1768,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         AllRows.Refresh();
         IgnoredRows.Refresh();
         ExceptionalRows.Refresh();
+        LeakRows.Refresh();
         UpdateCategoryCounts();
     }
 

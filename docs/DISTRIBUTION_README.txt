@@ -1,4 +1,4 @@
-GPU Preference Manager 1.0.0
+GPU Preference Manager 1.1.0
 ================================
 
 面向 Windows 11 x64 双显卡 / 混合输出环境的 GPU 偏好管理工具。
